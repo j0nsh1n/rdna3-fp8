@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the three HIP timing programs the rig wraps, into build/rig-bin/.
+# Build the HIP timing programs the rig wraps, into build/rig-bin/.
 # Compiling only: never runs the programs (no GPU access).
 set -euo pipefail
 
@@ -13,11 +13,12 @@ HIPCC="${HIPCC:-hipcc}"
 mkdir -p build/rig-bin
 
 "$HIPCC" -O3 -std=c++17 --offload-arch=gfx1100 examples/bandwidth/bandwidth.hip -o build/rig-bin/bandwidth -L/usr/lib64 -lamdhip64
+"$HIPCC" -O3 -std=c++17 --offload-arch=gfx1100 examples/bandwidth/alloc_split.hip -o build/rig-bin/alloc_split -L/usr/lib64 -lamdhip64
 "$HIPCC" -O3 -std=c++17 --offload-arch=gfx1100 examples/decode-gemv/fp8_gemv.hip -o build/rig-bin/fp8_gemv -L/usr/lib64 -lamdhip64
 "$HIPCC" -O3 -std=c++17 --offload-arch=gfx1100 examples/prompt-gemm/fp8_gemm.hip -o build/rig-bin/fp8_gemm -L/usr/lib64 -lhipblas -lamdhip64
 
 {
     "$HIPCC" --version
     echo "git HEAD: $(git rev-parse HEAD)"
-    sha256sum build/rig-bin/bandwidth build/rig-bin/fp8_gemv build/rig-bin/fp8_gemm
+    sha256sum build/rig-bin/bandwidth build/rig-bin/alloc_split build/rig-bin/fp8_gemv build/rig-bin/fp8_gemm
 } > build/rig-bin/BUILD-INFO.txt

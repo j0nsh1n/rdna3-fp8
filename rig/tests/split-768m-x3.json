@@ -1,0 +1,11 @@
+{
+  "name": "split-768m-x3",
+  "argv": ["build/rig-bin/alloc_split", "768", "3", "100"],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 120,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "read_gbps", "unit": "GB/s"}
+  ]
+}
