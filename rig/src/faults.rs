@@ -15,6 +15,28 @@ pub fn journal_cmd() -> String {
         .unwrap_or_else(|| "journalctl -k -b -o short-monotonic --no-pager".to_string())
 }
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(word) {
+        let start = from + rel;
+        let end = start + word.len();
+        let before_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let after_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 pub fn line_is_fault(line: &str, pci: &str) -> bool {
     let lower = line.to_lowercase();
     if !lower.contains("amdgpu") {
@@ -23,7 +45,16 @@ pub fn line_is_fault(line: &str, pci: &str) -> bool {
     if !lower.contains(&pci.to_lowercase()) {
         return false;
     }
-    KEYWORDS.iter().any(|k| lower.contains(k))
+    // `reset`/`timeout`/`hang` match as whole words only, so benign
+    // words like "preset", "changed" or "timeouts_total" stay out.
+    // The multi-word/underscore keywords match as substrings.
+    KEYWORDS.iter().any(|k| {
+        if k.contains(' ') || k.contains('_') {
+            lower.contains(k)
+        } else {
+            contains_word(&lower, k)
+        }
+    })
 }
 
 pub fn count_faults(pci: &str, cmd: &str) -> Result<usize, String> {
