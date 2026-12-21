@@ -39,10 +39,15 @@ under `pilot run --gpu` so the machine-wide GPU lock is held for the
 whole job:
 
 ```sh
-scripts/rig/run.sh run rig/tests/<name>.json
-scripts/rig/run.sh run rig/tests/<name>.json --out DIR --repeats 5
-scripts/rig/run.sh check rig/profiles/7900xt-oc.json
+scripts/rig/run.sh rig/tests/<name>.json
+scripts/rig/run.sh rig/tests/<name>.json --repeats 5
+rig/target/release/rig check rig/profiles/7900xt-oc.json
 ```
+
+`run.sh` builds the rig, writes the run folder to
+`build/rig-runs/<UTC time>-<spec name>/` (it passes `--out` itself)
+and records the host load at the start. `rig check` only reads sysfs
+and the journal, so it needs no lock.
 
 `rig check` only verifies card, profile, journal and idle/cool state,
 prints the card's state, and exits 0 or 2. It starts no child and writes
