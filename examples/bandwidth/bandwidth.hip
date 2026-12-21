@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,14 +18,30 @@
         }                                                                                     \
     } while (0)
 
-__global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned * __restrict__ sink) {
+static void rig_timed_start() {
+    std::printf("RIG mark=timed-start\n");
+    std::fflush(stdout);
+}
+
+static void rig_timed_end() {
+    std::printf("RIG mark=timed-end\n");
+    std::fflush(stdout);
+}
+
+static void rig_metric(const char * name, double value, const char * unit) {
+    std::printf("RIG metric=%s value=%.6g unit=%s\n", name, value, unit);
+    std::fflush(stdout);
+}
+
+__global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned * __restrict__ sink, unsigned guard) {
     unsigned acc = 0;
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         uint4 v = src[i];
         acc ^= v.x ^ v.y ^ v.z ^ v.w;
     }
-    // The data is zero, so this never writes; it keeps the loads from being removed.
-    if (acc == 0xdeadbeefu) {
+    // The host passes guard == 0, so this practically never writes; a runtime flag the compiler cannot
+    // prove false keeps the loads from being removed with zero or random data alike.
+    if (guard != 0 && acc == 0xdeadbeefu) {
         *sink = acc;
     }
 }
@@ -41,6 +58,11 @@ static void report(const char * name, std::vector<float> ms, double bytes) {
     const double best = ms.front();
     std::printf("%-5s bytes moved %.0f MiB  median %.3f ms = %.1f GB/s  best %.3f ms = %.1f GB/s\n", name,
                 bytes / (1 << 20), med, bytes / (med * 1e6), best, bytes / (best * 1e6));
+    char metric[64];
+    std::snprintf(metric, sizeof(metric), "%s_gbps", name);
+    rig_metric(metric, bytes / (med * 1e6), "GB/s");
+    std::snprintf(metric, sizeof(metric), "%s_best_gbps", name);
+    rig_metric(metric, bytes / (best * 1e6), "GB/s");
 }
 
 static void require_gfx1100() {
@@ -52,24 +74,72 @@ static void require_gfx1100() {
     }
 }
 
+static uint64_t splitmix64(uint64_t & state) {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
 int main(int argc, char ** argv) {
     require_gfx1100();
     const size_t bytes = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1024ull) << 20;  // MiB per buffer
-    const int reps = 50;
+    const char * fill = argc > 2 ? argv[2] : "zero";
+    const int reps = argc > 3 ? std::atoi(argv[3]) : 50;
+    if ((std::strcmp(fill, "zero") != 0 && std::strcmp(fill, "random") != 0) || reps < 1 || bytes == 0) {
+        std::fprintf(stderr, "usage: %s [MiB per buffer] [fill zero|random] [reps]\n", argv[0]);
+        return 2;
+    }
     const size_t n = bytes / sizeof(uint4);
 
     hipDeviceProp_t prop;
     CHECK(hipGetDeviceProperties(&prop, 0));
-    std::printf("device %s (%s), %d CUs, buffer %zu MiB, %d reps\n", prop.name, prop.gcnArchName,
-                prop.multiProcessorCount, bytes >> 20, reps);
+    std::printf("device %s (%s), %d CUs, buffer %zu MiB, fill=%s, %d reps\n", prop.name, prop.gcnArchName,
+                prop.multiProcessorCount, bytes >> 20, fill, reps);
 
     uint4 *src, *dst;
     unsigned * sink;
     CHECK(hipMalloc(&src, bytes));
     CHECK(hipMalloc(&dst, bytes));
     CHECK(hipMalloc(&sink, sizeof(unsigned)));
-    CHECK(hipMemset(src, 0, bytes));
     CHECK(hipMemset(dst, 0, bytes));
+    if (std::strcmp(fill, "random") == 0) {
+        // Fixed-seed splitmix64 on the host, in chunks; every 32-bit word is forced non-zero, so no
+        // 16-byte word of src is all zero. A read-back copy is checked the same way before timing.
+        const size_t chunk = std::min(bytes, (size_t) 16 << 20);
+        const size_t words = chunk / sizeof(uint4);
+        std::vector<uint4> stage(words);
+        uint64_t state = 0x243f6a8885a308d3ull;
+        for (size_t off = 0; off < bytes; off += chunk) {
+            const size_t cur = std::min(chunk, bytes - off) / sizeof(uint4);
+            for (size_t i = 0; i < cur; ++i) {
+                const uint64_t a = splitmix64(state), b = splitmix64(state);
+                uint32_t w[4] = {(uint32_t) a, (uint32_t) (a >> 32), (uint32_t) b, (uint32_t) (b >> 32)};
+                for (int q = 0; q < 4; ++q) {
+                    if (w[q] == 0) {
+                        w[q] = 0x9e3779b9u;
+                    }
+                }
+                stage[i] = make_uint4(w[0], w[1], w[2], w[3]);
+            }
+            CHECK(hipMemcpy(src + off / sizeof(uint4), stage.data(), cur * sizeof(uint4), hipMemcpyHostToDevice));
+        }
+        std::vector<uint4> back(words);
+        for (size_t off = 0; off < bytes; off += chunk) {
+            const size_t cur = std::min(chunk, bytes - off) / sizeof(uint4);
+            CHECK(hipMemcpy(back.data(), src + off / sizeof(uint4), cur * sizeof(uint4), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < cur; ++i) {
+                const uint4 v = back[i];
+                if ((v.x | v.y | v.z | v.w) == 0) {
+                    std::fprintf(stderr, "random fill: 16-byte word %zu of src is all zero\n",
+                                 off / sizeof(uint4) + i);
+                    return 1;
+                }
+            }
+        }
+    } else {
+        CHECK(hipMemset(src, 0, bytes));
+    }
 
     const int block = 256;
     const int grid = prop.multiProcessorCount * 32;
@@ -78,10 +148,6 @@ int main(int argc, char ** argv) {
     CHECK(hipEventCreate(&t1));
 
     auto time_it = [&](auto launch) {
-        for (int i = 0; i < 5; ++i) {
-            launch();
-        }
-        CHECK(hipDeviceSynchronize());
         std::vector<float> ms;
         for (int i = 0; i < reps; ++i) {
             CHECK(hipEventRecord(t0));
@@ -95,8 +161,17 @@ int main(int argc, char ** argv) {
         return ms;
     };
 
-    report("read", time_it([&] { read_kernel<<<grid, block>>>(src, n, sink); }), (double) bytes);
-    report("copy", time_it([&] { copy_kernel<<<grid, block>>>(src, dst, n); }), 2.0 * bytes);
+    for (int i = 0; i < 5; ++i) {
+        read_kernel<<<grid, block>>>(src, n, sink, 0);
+        copy_kernel<<<grid, block>>>(src, dst, n);
+    }
+    CHECK(hipDeviceSynchronize());
+    rig_timed_start();
+    std::vector<float> read_ms = time_it([&] { read_kernel<<<grid, block>>>(src, n, sink, 0); });
+    std::vector<float> copy_ms = time_it([&] { copy_kernel<<<grid, block>>>(src, dst, n); });
+    rig_timed_end();
+    report("read", read_ms, (double) bytes);
+    report("copy", copy_ms, 2.0 * bytes);
 
     CHECK(hipFree(src));
     CHECK(hipFree(dst));
