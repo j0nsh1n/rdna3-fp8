@@ -48,7 +48,7 @@ Exit codes:
   3  results written but a metric has too much spread or too few repeats
   4  child failed (non-zero exit, timeout, or a bad/missing metric)
   6  too many void repeats (3)
-  11 driver fault or reset seen
+  11 driver fault or reset seen, or the fault journal shrank
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +242,9 @@ fn write_summary_and_manifest(
     fault_baseline: usize,
     start: SystemTime,
     with_summary: bool,
-) -> Vec<stats::MetricSummary> {
+    outcome: Option<&str>,
+    repeats_target: usize,
+) -> Result<Vec<stats::MetricSummary>, String> {
     let ok_maps: Vec<&BTreeMap<String, f64>> = records
         .iter()
         .filter(|r| r.is_ok())
@@ -252,7 +254,27 @@ fn write_summary_and_manifest(
     let void_count = records.iter().filter(|r| r.is_void()).count();
     if with_summary {
         let window = report::pooled_window_stats(records);
-        let _ = report::write_summary(dir, spec, &profile.name, &summaries, &window, void_count);
+        // None = run completed: ok only when every metric verdict is Ok.
+        // Stopped-early callers pass their outcome explicitly.
+        let outcome_str = outcome.unwrap_or_else(|| {
+            if summaries.iter().all(|s| s.verdict == stats::Verdict::Ok) {
+                "ok"
+            } else {
+                "results_bad"
+            }
+        });
+        let repeats_ok = records.iter().filter(|r| r.is_ok()).count();
+        report::write_summary(
+            dir,
+            spec,
+            &profile.name,
+            &summaries,
+            &window,
+            void_count,
+            outcome_str,
+            repeats_target,
+            repeats_ok,
+        )?;
     }
     let manifest = build_manifest(
         spec,
@@ -262,8 +284,8 @@ fn write_summary_and_manifest(
         start,
         SystemTime::now(),
     );
-    let _ = report::write_json(&dir.join("manifest.json"), &manifest);
-    summaries
+    report::write_json(&dir.join("manifest.json"), &manifest)?;
+    Ok(summaries)
 }
 
 fn cmd_check(profile_path: &Path) -> Outcome {
@@ -379,9 +401,21 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         if !records.is_empty() {
             if let Err(e) = wait_idle_cool(&found, origin) {
                 eprintln!("rig run: refused between repeats: {e}");
-                write_summary_and_manifest(
-                    &dir, &loaded, &profile, &found, &records, baseline, start_time, true,
-                );
+                if let Err(e) = write_summary_and_manifest(
+                    &dir,
+                    &loaded,
+                    &profile,
+                    &found,
+                    &records,
+                    baseline,
+                    start_time,
+                    true,
+                    Some("refused"),
+                    target as usize,
+                ) {
+                    eprintln!("rig run: {e}");
+                    return Outcome::UsageOrInternal;
+                }
                 return Outcome::Refused;
             }
         }
@@ -402,13 +436,32 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                     None,
                     samples,
                 );
-                let _ = report::write_repeat(&dir, &record);
-                let _ = std::fs::write(dir.join(format!("stdout-{index}.txt")), "");
+                if let Err(e) = report::write_repeat(&dir, &record) {
+                    eprintln!("rig run: {e}");
+                    return Outcome::UsageOrInternal;
+                }
+                let stdout_path = dir.join(format!("stdout-{index}.txt"));
+                if let Err(e) = std::fs::write(&stdout_path, "") {
+                    eprintln!("rig run: cannot write {}: {e}", stdout_path.display());
+                    return Outcome::UsageOrInternal;
+                }
                 records.push(record);
                 eprintln!("rig run: repeat {index} failed: {e}");
-                write_summary_and_manifest(
-                    &dir, &loaded, &profile, &found, &records, baseline, start_time, true,
-                );
+                if let Err(e) = write_summary_and_manifest(
+                    &dir,
+                    &loaded,
+                    &profile,
+                    &found,
+                    &records,
+                    baseline,
+                    start_time,
+                    true,
+                    Some("child_failed"),
+                    target as usize,
+                ) {
+                    eprintln!("rig run: {e}");
+                    return Outcome::UsageOrInternal;
+                }
                 return Outcome::ChildFailed;
             }
         };
@@ -417,9 +470,16 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             .iter()
             .map(|(_, l)| format!("{l}\n"))
             .collect::<String>();
-        let _ = std::fs::write(dir.join(format!("stdout-{index}.txt")), stdout_text);
+        let stdout_path = dir.join(format!("stdout-{index}.txt"));
+        if let Err(e) = std::fs::write(&stdout_path, stdout_text) {
+            eprintln!("rig run: cannot write {}: {e}", stdout_path.display());
+            return Outcome::UsageOrInternal;
+        }
         if !stderr_path.exists() {
-            let _ = std::fs::write(&stderr_path, "");
+            if let Err(e) = std::fs::write(&stderr_path, "") {
+                eprintln!("rig run: cannot write {}: {e}", stderr_path.display());
+                return Outcome::UsageOrInternal;
+            }
         }
         let parsed = child::parse_lines(&raw.lines, &loaded.metrics);
         let any_thermal = samples
@@ -480,46 +540,83 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             clocks,
             samples,
         );
-        let _ = report::write_repeat(&dir, &record);
+        if let Err(e) = report::write_repeat(&dir, &record) {
+            eprintln!("rig run: {e}");
+            return Outcome::UsageOrInternal;
+        }
         records.push(record);
 
         // Recount faults after every repeat; a failed journal here means
         // we cannot prove there was no fault.
         let recount = faults::count_faults(&found.pci_address, &journal);
-        match recount {
-            Err(e) => {
-                eprintln!("rig run: driver fault check failed after repeat {index}: {e}");
-                write_summary_and_manifest(
-                    &dir, &loaded, &profile, &found, &records, baseline, start_time, false,
-                );
-                return Outcome::DriverFault;
+        let fault_stop: Option<String> = match recount {
+            Err(e) => Some(format!(
+                "driver fault check failed after repeat {index}: {e}"
+            )),
+            Ok(n) if n > baseline => Some(format!(
+                "driver fault seen after repeat {index} ({n} vs baseline {baseline})"
+            )),
+            Ok(n) if n < baseline => Some("journal shrank; cannot prove no fault".to_string()),
+            Ok(_) => None,
+        };
+        if let Some(msg) = fault_stop {
+            eprintln!("rig run: {msg}");
+            if let Err(e) = write_summary_and_manifest(
+                &dir,
+                &loaded,
+                &profile,
+                &found,
+                &records,
+                baseline,
+                start_time,
+                false,
+                None,
+                target as usize,
+            ) {
+                eprintln!("rig run: {e}");
+                return Outcome::UsageOrInternal;
             }
-            Ok(n) if n > baseline => {
-                eprintln!(
-                    "rig run: driver fault seen after repeat {index} ({n} vs baseline {baseline})"
-                );
-                write_summary_and_manifest(
-                    &dir, &loaded, &profile, &found, &records, baseline, start_time, false,
-                );
-                return Outcome::DriverFault;
-            }
-            _ => {}
+            return Outcome::DriverFault;
         }
 
         if is_failed {
             eprintln!("rig run: repeat {index} failed");
-            write_summary_and_manifest(
-                &dir, &loaded, &profile, &found, &records, baseline, start_time, true,
-            );
+            if let Err(e) = write_summary_and_manifest(
+                &dir,
+                &loaded,
+                &profile,
+                &found,
+                &records,
+                baseline,
+                start_time,
+                true,
+                Some("child_failed"),
+                target as usize,
+            ) {
+                eprintln!("rig run: {e}");
+                return Outcome::UsageOrInternal;
+            }
             return Outcome::ChildFailed;
         }
         if is_void {
             void_count += 1;
             if void_count >= limits::MAX_VOIDS {
                 eprintln!("rig run: too many void repeats ({void_count})");
-                write_summary_and_manifest(
-                    &dir, &loaded, &profile, &found, &records, baseline, start_time, true,
-                );
+                if let Err(e) = write_summary_and_manifest(
+                    &dir,
+                    &loaded,
+                    &profile,
+                    &found,
+                    &records,
+                    baseline,
+                    start_time,
+                    true,
+                    Some("too_many_voids"),
+                    target as usize,
+                ) {
+                    eprintln!("rig run: {e}");
+                    return Outcome::UsageOrInternal;
+                }
                 return Outcome::TooManyVoids;
             }
         }
@@ -528,9 +625,24 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         }
     }
 
-    let summaries = write_summary_and_manifest(
-        &dir, &loaded, &profile, &found, &records, baseline, start_time, true,
-    );
+    let summaries = match write_summary_and_manifest(
+        &dir,
+        &loaded,
+        &profile,
+        &found,
+        &records,
+        baseline,
+        start_time,
+        true,
+        None,
+        target as usize,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rig run: {e}");
+            return Outcome::UsageOrInternal;
+        }
+    };
     print_summary(&loaded, &summaries, &records);
     if summaries.iter().all(|s| s.verdict == stats::Verdict::Ok) {
         Outcome::Ok

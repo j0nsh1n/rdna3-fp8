@@ -24,9 +24,12 @@ pass/fail verdict per metric.
 - A child that exits non-zero, times out, or prints a missing,
   duplicated, unreadable or wrongly-united metric fails the run.
 - Driver faults are counted from the kernel journal before the run and
-  re-counted after every repeat. A new fault, or a journal that cannot
-  be read, stops the run. A failed journal command is never read as
-  "no faults".
+  re-counted after every repeat. A new fault, a journal that cannot
+  be read, or a journal count lower than the baseline (journal shrank;
+  cannot prove no fault) stops the run. A failed journal command is
+  never read as "no faults".
+- Every file written into the run folder is checked: a failed write
+  ends the run with exit 1 and a message naming the file.
 - The rig never opens the DRM/KFD device nodes; it only reads sysfs.
 
 ## Running it
@@ -62,22 +65,26 @@ default 600). `rig --help` lists them with the exit codes.
 - `repeat-<i>.json` — one per attempt, voids included: status, metrics,
   timed window, window clock/power/temperature statistics, all samples.
 - `stdout-<i>.txt`, `stderr-<i>.txt` — the child's output for that attempt.
-- `summary.json`, `summary.md` — one row per metric: median, min–max,
-  spread %, repeat count, window clocks, power and hotspot, verdict;
-  then the profile name and the void count. Verdicts are computed over
-  successful repeats only. A driver fault writes no summary.
+- `summary.json`, `summary.md` — top-level `outcome` (`ok`,
+  `results_bad`, `child_failed`, `too_many_voids` or `refused`; the
+  markdown carries the same `Outcome:` line), `repeats_target` and
+  `repeats_ok`, then one row per metric: median, min–max, spread %,
+  repeat count, window clocks, power and hotspot, verdict; then the
+  profile name and the void count. Verdicts are computed over
+  successful repeats only, and a run that stopped early never shows
+  outcome `ok`. A driver fault writes no summary.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | every metric verdict is Ok |
-| 1 | usage error or internal failure (bad spec/profile file) |
+| 1 | usage error or internal failure (bad spec/profile file, or a failed write into the run folder) |
 | 2 | refused before start: wrong card or settings, too few repeats, not idle/cool, journal unreadable |
 | 3 | results written, but a metric verdict is Spread or TooFew |
 | 4 | a repeat failed: child error, timeout, or a bad/missing metric |
 | 6 | three void repeats (exit 6 wins over TooFew) |
-| 11 | a driver fault appeared during a repeat, or faults could not be checked after one |
+| 11 | a driver fault appeared during a repeat, faults could not be checked after one, or the fault journal shrank below the baseline |
 
 ## What this cannot prove
 

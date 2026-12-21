@@ -151,9 +151,11 @@ pub fn summary_markdown(
     summaries: &[MetricSummary],
     window: &WindowStats,
     void_count: usize,
+    outcome: &str,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {} results\n\n", spec.name));
+    out.push_str(&format!("Outcome: {outcome}\n\n"));
     out.push_str("| metric | unit | median | min-max | spread % | n | sclk median (p10-p90) | mclk median | power median/max | hotspot max | verdict |\n");
     out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
     for s in summaries {
@@ -204,6 +206,7 @@ pub fn write_repeat(dir: &Path, record: &RepeatRecord) -> Result<(), String> {
     write_json(&dir.join(format!("repeat-{}.json", record.index)), &value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_summary(
     dir: &Path,
     spec: &TestSpec,
@@ -211,18 +214,25 @@ pub fn write_summary(
     summaries: &[MetricSummary],
     window: &WindowStats,
     void_count: usize,
+    outcome: &str,
+    repeats_target: usize,
+    repeats_ok: usize,
 ) -> Result<(), String> {
     let value = serde_json::json!({
         "spec_name": spec.name,
         "profile": profile_name,
+        "outcome": outcome,
+        "repeats_target": repeats_target,
+        "repeats_ok": repeats_ok,
         "void_count": void_count,
         "ok_repeats": summaries.first().map(|s| s.n).unwrap_or(0),
         "metrics": summaries,
         "window": window,
     });
     write_json(&dir.join("summary.json"), &value)?;
-    let md = summary_markdown(spec, profile_name, summaries, window, void_count);
-    std::fs::write(dir.join("summary.md"), md).map_err(|e| format!("cannot write summary.md: {e}"))
+    let md = summary_markdown(spec, profile_name, summaries, window, void_count, outcome);
+    let md_path = dir.join("summary.md");
+    std::fs::write(&md_path, md).map_err(|e| format!("cannot write {}: {e}", md_path.display()))
 }
 
 #[cfg(test)]
