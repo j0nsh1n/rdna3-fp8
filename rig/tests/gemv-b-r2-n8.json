@@ -1,0 +1,12 @@
+{
+  "name": "gemv-b-r2-n8",
+  "argv": ["build/rig-bin/fp8_gemv", "b", "2", "8", "16384", "14336", "200", "time"],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 120,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "median_us", "unit": "us"},
+    {"name": "weight_gbps", "unit": "GB/s"}
+  ]
+}

@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CHECK(x)                                                                                    \
@@ -675,6 +676,35 @@ static void require_gfx1100() {
     }
 }
 
+static void rig_timed_start() {
+    std::printf("RIG mark=timed-start\n");
+    std::fflush(stdout);
+}
+
+static void rig_timed_end() {
+    std::printf("RIG mark=timed-end\n");
+    std::fflush(stdout);
+}
+
+static void rig_metric(const std::string & name, double value, const char * unit) {
+    std::printf("RIG metric=%s value=%.6g unit=%s\n", name.c_str(), value, unit);
+    std::fflush(stdout);
+}
+
+// Variant name lower-cased, every non-[a-z0-9] character replaced by '_', plus the metric suffix.
+static std::string rig_variant_metric(const char * variant, const char * suffix) {
+    std::string s;
+    for (const char * p = variant; *p != '\0'; ++p) {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');
+        }
+        s += (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ? c : '_';
+    }
+    s += suffix;
+    return s;
+}
+
 static const Var * find_var(const char * name) {
     for (int i = 0; i < NVARS; ++i) {
         if (std::strcmp(VARS[i].name, name) == 0) {
@@ -879,9 +909,13 @@ int main(int argc, char ** argv) {
         conv();
         v.fn(ctx, v.splits);
         check(v.name);
+        rig_timed_start();
         const Timing t = time_fn([&] { if (!v.fused) { conv(); } v.fn(ctx, v.splits); }, reps);
+        rig_timed_end();
         std::printf("median %.1f us (min %.1f, p90 %.1f), %.2f TFLOPS (2*M*N*K); batch mean %.1f us\n", t.med_us, t.min_us,
                     t.p90_us, tflops(M, N, K, t.med_us), t.batch_us);
+        rig_metric(rig_variant_metric(v.name, "_us"), t.med_us, "us");
+        rig_metric(rig_variant_metric(v.name, "_tflops"), tflops(M, N, K, t.med_us), "TFLOPS");
         return rc;
     }
 
@@ -912,16 +946,27 @@ int main(int argc, char ** argv) {
         const __half a16 = __float2half(1.0f), b16 = __float2half(0.0f);
         const float a32 = 1.0f, b32 = 0.0f;
         auto g16 = [&] {
-            hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a16, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b16, c16,
+            return hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a16, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b16, c16,
                           HIPBLAS_R_16F, M, HIPBLAS_COMPUTE_16F, HIPBLAS_GEMM_DEFAULT);
         };
         auto g32 = [&] {
-            hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a32, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b32, c32,
+            return hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a32, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b32, c32,
                           HIPBLAS_R_32F, M, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
         };
+        // A rejected call queues no work but still times as fast; check each status once before timing.
+        if (g16() != HIPBLAS_STATUS_SUCCESS || g32() != HIPBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "hipblasGemmEx failed\n");
+            return 1;
+        }
+        CHECK(hipDeviceSynchronize());
+        rig_timed_start();
         const Timing t16 = time_fn(g16, reps), t32 = time_fn(g32, reps);
         std::printf("RESULT M=%d N=%d K=%d hipblas16F %.1f us %.2f TF (batch %.1f) | hipblas32F %.1f us %.2f TF (batch %.1f)\n", M, N, K,
                     t16.med_us, tflops(M, N, K, t16.med_us), t16.batch_us, t32.med_us, tflops(M, N, K, t32.med_us), t32.batch_us);
+        rig_metric("hipblas16f_us", t16.med_us, "us");
+        rig_metric("hipblas16f_tflops", tflops(M, N, K, t16.med_us), "TFLOPS");
+        rig_metric("hipblas32f_us", t32.med_us, "us");
+        rig_metric("hipblas32f_tflops", tflops(M, N, K, t32.med_us), "TFLOPS");
         CHECK(hipFree(w16));
         CHECK(hipFree(y16));
         CHECK(hipFree(c16));
@@ -930,6 +975,7 @@ int main(int argc, char ** argv) {
     }
     const Timing tc = time_fn(conv, reps);
     std::printf("RESULT M=%d N=%d K=%d act-convert %.1f us\n", M, N, K, tc.med_us);
+    rig_metric("actconv_us", tc.med_us, "us");
     for (const Var * v : sel) {
         CHECK(hipMemset(dd, 0, (size_t) Np * M * 4));
         conv();
@@ -939,6 +985,10 @@ int main(int argc, char ** argv) {
         const Timing tt = time_fn([&] { if (!v->fused) { conv(); } v->fn(ctx, v->splits); }, reps);
         std::printf("RESULT M=%d N=%d K=%d %s gemm %.1f us %.2f TF (batch %.1f) | conv+gemm %.1f us %.2f TF (batch %.1f)\n", M, N, K, v->name,
                     tg.med_us, tflops(M, N, K, tg.med_us), tg.batch_us, tt.med_us, tflops(M, N, K, tt.med_us), tt.batch_us);
+        rig_metric(rig_variant_metric(v->name, "_gemm_us"), tg.med_us, "us");
+        rig_metric(rig_variant_metric(v->name, "_gemm_tflops"), tflops(M, N, K, tg.med_us), "TFLOPS");
+        rig_metric(rig_variant_metric(v->name, "_conv_gemm_us"), tt.med_us, "us");
     }
+    rig_timed_end();
     return rc;
 }

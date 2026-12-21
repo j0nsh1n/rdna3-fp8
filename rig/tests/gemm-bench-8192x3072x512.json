@@ -1,0 +1,64 @@
+{
+  "name": "gemm-bench-8192x3072x512",
+  "argv": [
+    "build/rig-bin/fp8_gemm",
+    "512",
+    "8192",
+    "3072",
+    "50",
+    "bench",
+    "v1",
+    "v2",
+    "t128x128x64_w4x2_nt",
+    "f128x128x64_w4x2",
+    "f128x128x64_s2",
+    "f128x256x64",
+    "r128x128x64_w4x2"
+  ],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 600,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {
+      "name": "hipblas16f_us",
+      "unit": "us"
+    },
+    {
+      "name": "hipblas32f_us",
+      "unit": "us"
+    },
+    {
+      "name": "actconv_us",
+      "unit": "us"
+    },
+    {
+      "name": "v1_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "v2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_w4x2_nt_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x128x64_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x128x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x256x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r128x128x64_w4x2_gemm_us",
+      "unit": "us"
+    }
+  ]
+}

@@ -48,6 +48,10 @@ hipcc -O3 -std=c++17 --offload-arch=gfx1100 decode-gemv/fp8_gemv.hip -o fp8_gemv
 - `nan`: plants 0x7F in row 5 and 0xFF in the last row. Exactly those rows must come out NaN in every column.
 - `ovf`: plants an activation of 1e5 (above FP16's 65504) in column 0. Variant b must fall back and stay exact.
 
+It prints `RIG mark=timed-start` / `RIG mark=timed-end` around the timed loop (after the warm-ups) and `RIG metric=`
+lines for `median_us`, `p90_us` and `weight_gbps`, with the same values as the printed median line, for the `rig`
+wrapper (`scripts/rig/build-examples.sh` builds it into `build/rig-bin/`).
+
 To see the instruction counts, add `-save-temps` and run `tools/loop_isa.py` on the `.s` file.
 
 ## prompt-gemm/fp8_gemm.hip
@@ -65,6 +69,12 @@ patch needs only 128 and 64). Without `bench`, it checks the first variant you n
 `bench` it first times hipBLAS on the same shape (FP16 and FP32 output), then the variants you name (`all` for every
 variant). `nan` plants NaN codes as in the decode program.
 
+It prints one `RIG mark=timed-start` / `RIG mark=timed-end` window per run: in checked mode around the timing, in
+`bench` mode from before the first timed call to after the last. Metrics are `RIG metric=` lines: `hipblas16f_us`,
+`hipblas16f_tflops`, `hipblas32f_us`, `hipblas32f_tflops` and `actconv_us`, plus per variant `<variant>_gemm_us`,
+`<variant>_gemm_tflops` and `<variant>_conv_gemm_us` in bench mode (`<variant>_us` and `<variant>_tflops` in checked
+mode), with variant names lower-cased and non-`[a-z0-9]` characters replaced by `_`.
+
 ## bandwidth/bandwidth.hip
 
 Read-only and copy bandwidth of the card with 16-byte loads, as a ceiling for decode kernels. On the RX 7900 XT it gives
@@ -72,10 +82,17 @@ about 754 GB/s read and 603 GB/s copy with the default 1 GiB buffers.
 
 ```
 hipcc -O3 -std=c++17 --offload-arch=gfx1100 bandwidth/bandwidth.hip -o bandwidth -lamdhip64
-./bandwidth [MiB per buffer]
+./bandwidth [MiB per buffer] [fill zero|random] [reps]
 ```
 
-Use buffers much larger than the 80 MB Infinity Cache, or the numbers will be too high.
+Defaults are 1024 MiB, `zero` fill and 50 reps, so the old command line prints the same lines as before, plus a
+`fill zero` line. `random` fills the source buffer with a fixed-seed pseudo-random pattern in which no 16-byte word
+is all zero (checked on a copy read back from the card before timing); the destination stays zeroed. Use buffers
+much larger than the 80 MB Infinity Cache, or the numbers will be too high.
+
+It prints `RIG mark=timed-start` / `RIG mark=timed-end` around both timed loops (after the warm-ups) and `RIG
+metric=` lines for `read_gbps`, `copy_gbps`, `read_best_gbps` and `copy_best_gbps`, computed with the same formula
+as the printed lines, for the `rig` wrapper.
 
 ## pytorch/fp8_linear.py and pytorch/fp8_ext.hip
 
