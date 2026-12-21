@@ -943,9 +943,18 @@ fn garbled_sclk() {
 fn garbled_hotspot() {
     let fx = Fx::new("garbled_hotspot");
     fx.write_dev("hwmon/hwmon3/temp2_input", "x\n");
-    fx.good_stub();
+    fx.stub(
+        "date +%s%3N > child_start.txt\n\
+         printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
+         printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG mark=timed-end\\n'",
+    );
     fx.spec_default();
-    let started = Instant::now();
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     let child = Command::new(env!("CARGO_BIN_EXE_rig"))
         .current_dir(&fx.work)
         .env("RIG_SYSFS_ROOT", &fx.sysroot)
@@ -959,9 +968,15 @@ fn garbled_hotspot() {
     std::thread::sleep(Duration::from_millis(350));
     fx.write_dev("hwmon/hwmon3/temp2_input", "40000\n");
     let out = child.wait_with_output().unwrap();
+    let child_start_ms: i64 = fs::read_to_string(fx.work.join("child_start.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     assert!(
-        started.elapsed() >= Duration::from_millis(350),
-        "garbage hotspot must not pass the cool wait"
+        child_start_ms - started_ms >= 300,
+        "child started {}ms after rig start; garbage hotspot must not pass the cool wait",
+        child_start_ms - started_ms
     );
     assert_code(&out, 0);
 }
