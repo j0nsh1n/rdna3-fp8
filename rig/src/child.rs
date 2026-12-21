@@ -2,7 +2,8 @@ use crate::sampler::SamplerHandle;
 use crate::spec::MetricSpec;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,17 @@ pub struct RawChild {
     pub status_code: Option<i32>,
     pub timed_out: bool,
     pub thermal_killed: bool,
+}
+
+fn kill_group(child: &mut Child) {
+    // The child leads its own group (process_group(0)), so -pid is the group.
+    let pgid = format!("-{}", child.id());
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &pgid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
 }
 
 pub fn run_child(
@@ -31,7 +43,8 @@ pub fn run_child(
     let mut cmd = Command::new(&argv[0]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr_file));
+        .stderr(Stdio::from(stderr_file))
+        .process_group(0);
     if argv.len() > 1 {
         cmd.args(&argv[1..]);
     }
@@ -67,7 +80,6 @@ pub fn run_child(
     let mut lines: Vec<(u64, String)> = Vec::new();
     let mut timed_out = false;
     let mut thermal_killed = false;
-    let mut eof = false;
     loop {
         if sampler.thermal_hit.load(Ordering::SeqCst) {
             thermal_killed = true;
@@ -81,33 +93,31 @@ pub fn run_child(
             Ok(item) => lines.push(item),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(_status)) = child.try_wait() {
-                    // Drain whatever is left, then finish.
-                    while let Ok(item) = rx.recv_timeout(Duration::from_millis(20)) {
-                        lines.push(item);
-                    }
-                    eof = true;
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                eof = true;
                 break;
             }
         }
     }
     if timed_out || thermal_killed {
-        let _ = child.kill();
+        kill_group(&mut child);
     }
-    // Reap, bounded by the same timeout for the natural-exit path.
+    // Reap. Also polls thermal/timeout here: stdout may already be
+    // closed (Disconnected) while the child is still running.
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if timed_out || thermal_killed || started.elapsed() >= timeout {
-                    if !timed_out && !thermal_killed {
-                        timed_out = true;
-                    }
-                    let _ = child.kill();
+                if !thermal_killed && sampler.thermal_hit.load(Ordering::SeqCst) {
+                    thermal_killed = true;
+                }
+                if !timed_out && !thermal_killed && started.elapsed() >= timeout {
+                    timed_out = true;
+                }
+                if timed_out || thermal_killed {
+                    kill_group(&mut child);
                     match child.wait() {
                         Ok(s) => break Some(s),
                         Err(_) => break None,
@@ -118,18 +128,11 @@ pub fn run_child(
             Err(_) => break None,
         }
     };
-    if eof {
-        // Reader ends at EOF; drain stragglers already queued.
-        while let Ok(item) = rx.try_recv() {
-            lines.push(item);
-        }
-    }
     let _ = reader.join();
-    // Any lines the reader sent after the break (kill paths) are in the channel.
-    if timed_out || thermal_killed {
-        while let Ok(item) = rx.try_recv() {
-            lines.push(item);
-        }
+    // Lines the reader sent at any point, including during join, are
+    // queued in the channel; drain on every path.
+    while let Ok(item) = rx.try_recv() {
+        lines.push(item);
     }
     Ok(RawChild {
         lines,
@@ -154,39 +157,52 @@ pub fn parse_lines(lines: &[(u64, String)], spec_metrics: &[MetricSpec]) -> Pars
         .iter()
         .map(|m| (m.name.as_str(), m.unit.as_str()))
         .collect();
-    let mut starts: Vec<u64> = Vec::new();
-    let mut ends: Vec<u64> = Vec::new();
+    let mut starts: Vec<(usize, u64)> = Vec::new();
+    let mut ends: Vec<(usize, u64)> = Vec::new();
     let mut metrics: BTreeMap<String, f64> = BTreeMap::new();
     let mut metric_error: Option<String> = None;
 
-    for (t, raw) in lines {
+    for (idx, (t, raw)) in lines.iter().enumerate() {
         let line = raw.trim();
         if line == "RIG mark=timed-start" {
-            starts.push(*t);
+            starts.push((idx, *t));
         } else if line == "RIG mark=timed-end" {
-            ends.push(*t);
-        } else if let Some(rest) = line.strip_prefix("RIG metric=") {
-            let mut value_tok: Option<String> = None;
-            let mut unit_tok: Option<String> = None;
-            // After stripping "metric=", the first token is the metric name.
-            let mut tokens = rest.split_whitespace();
-            let name: Option<String> = tokens.next().map(|s| s.to_string());
-            for tok in tokens {
-                if let Some(v) = tok.strip_prefix("value=") {
-                    value_tok = Some(v.to_string());
-                } else if let Some(u) = tok.strip_prefix("unit=") {
-                    unit_tok = Some(u.to_string());
-                }
-            }
-            let Some(name) = name else { continue };
+            ends.push((idx, *t));
+        } else if line.starts_with("RIG metric=") {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            // Candidate name: token after `metric=` (the next token when
+            // it is bare `metric=`, as in `metric= name`).
+            let candidate: Option<String> = tokens.get(1).and_then(|tok| {
+                tok.strip_prefix("metric=").and_then(|n| {
+                    if n.is_empty() {
+                        tokens.get(2).map(|s| s.to_string())
+                    } else {
+                        Some(n.to_string())
+                    }
+                })
+            });
+            let Some(name) = candidate else { continue };
             let Some(spec_unit) = spec_map.get(name.as_str()).copied() else {
                 continue; // unknown metric: ignored, kept in the log
             };
             if metric_error.is_some() {
                 continue;
             }
+            // Exactly `RIG metric=<name> value=<v> unit=<u>`: three
+            // tokens after RIG, in that order, nothing else.
+            let shape_ok = tokens.len() == 4
+                && tokens[1] == format!("metric={name}").as_str()
+                && tokens[2].starts_with("value=")
+                && tokens[3].starts_with("unit=");
+            if !shape_ok {
+                metric_error = Some(format!(
+                    "metric {name} line malformed: expected `RIG metric={name} value=<v> unit=<u>`, got `{line}`"
+                ));
+                continue;
+            }
+            let value_str = &tokens[2]["value=".len()..];
+            let unit_tok = &tokens[3]["unit=".len()..];
             let dup = metrics.contains_key(&name);
-            let value_str = value_tok.unwrap_or_default();
             let parsed: Option<f64> = value_str.parse::<f64>().ok().filter(|v| v.is_finite());
             match parsed {
                 None => {
@@ -197,12 +213,12 @@ pub fn parse_lines(lines: &[(u64, String)], spec_metrics: &[MetricSpec]) -> Pars
                 Some(v) => {
                     if dup {
                         metric_error = Some(format!("metric {name} printed twice"));
-                    } else if unit_tok.as_deref() == Some(spec_unit) {
+                    } else if unit_tok == spec_unit {
                         metrics.insert(name.clone(), v);
                     } else {
                         metric_error = Some(format!(
                             "metric {name} unit {:?} differs from spec unit {spec_unit:?}",
-                            unit_tok.as_deref()
+                            Some(unit_tok)
                         ));
                         metrics.insert(name.clone(), v);
                     }
@@ -217,13 +233,13 @@ pub fn parse_lines(lines: &[(u64, String)], spec_metrics: &[MetricSpec]) -> Pars
             starts.len(),
             ends.len()
         ))
-    } else if ends[0] < starts[0] {
+    } else if ends[0].0 < starts[0].0 || ends[0].1 < starts[0].1 {
         Some("timed-end before timed-start".to_string())
     } else {
         None
     };
     let window = if marks_error.is_none() {
-        Some((starts[0], ends[0]))
+        Some((starts[0].1, ends[0].1))
     } else {
         None
     };

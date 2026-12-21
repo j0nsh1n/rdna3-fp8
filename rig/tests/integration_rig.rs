@@ -111,6 +111,8 @@ impl Fx {
         );
         self.stub(&body);
     }
+    // The cool-down writer runs under setsid so it survives the
+    // process-group kill on a thermal stop (it is not in the child's group).
     fn thermal_stub(&self, values: &[&str], thermal_attempts: &[usize]) {
         let junction = self
             .dev_path("hwmon/hwmon3/temp2_input")
@@ -133,7 +135,7 @@ impl Fx {
             "esac\nprintf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
              printf 'RIG metric=read_gbps value=%s unit=GB/s\\n' \"$v\"\n\
              printf 'RIG metric=copy_gbps value=%s unit=GB/s\\n' \"$v\"\n\
-             case $c in {pat}) printf '96000\\n' > '{junction}'; (sleep 0.4; printf '40000\\n' > '{junction}') >/dev/null 2>&1 & sleep 5;; esac\n\
+             case $c in {pat}) printf '96000\\n' > '{junction}'; setsid sh -c \"sleep 0.4; printf '40000\\n' > '{junction}'\" >/dev/null 2>&1 & sleep 5;; esac\n\
              printf 'RIG mark=timed-end\\n'",
         ));
         self.stub(&body);
@@ -830,7 +832,7 @@ fn label_swap_temp() {
          printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
          printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
          printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
-         if [ $c -eq 1 ]; then printf '96000\\n' > '{junction}'; (sleep 0.4; printf '40000\\n' > '{junction}') >/dev/null 2>&1 & sleep 5; fi\n\
+         if [ $c -eq 1 ]; then printf '96000\\n' > '{junction}'; setsid sh -c \"sleep 0.4; printf '40000\\n' > '{junction}'\" >/dev/null 2>&1 & sleep 5; fi\n\
          printf 'RIG mark=timed-end\\n'"
     );
     fx.stub(&body);
@@ -994,7 +996,7 @@ fn heat_kill() {
     let body = format!(
         "printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
          printf '95000\\n' > '{junction}'\n\
-         (sleep 0.3; printf '40000\\n' > '{junction}') >/dev/null 2>&1 &\n\
+         setsid sh -c \"sleep 0.3; printf '40000\\n' > '{junction}'\" >/dev/null 2>&1 &\n\
          exec sleep 30"
     );
     fx.stub(&body);
@@ -1467,7 +1469,7 @@ fn thermal_after_stdout_close() {
     let body = format!(
         "c=0; if [ -f count ]; then c=$(cat count); fi; c=$((c+1)); echo $c > count\n\
          printf 'RIG mark=timed-start\\n'\n\
-         if [ $c -eq 1 ]; then printf '96000\\n' > '{junction}'; (sleep 0.4; printf '40000\\n' > '{junction}') >/dev/null 2>&1 & exec >&-; sleep 30; fi\n\
+         if [ $c -eq 1 ]; then printf '96000\\n' > '{junction}'; exec >&-; sleep 30; fi\n\
          sleep 0.05\n\
          printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
          printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
@@ -1476,7 +1478,22 @@ fn thermal_after_stdout_close() {
     fx.stub(&body);
     fx.spec_default_timeout(8);
     let started = Instant::now();
-    let out = fx.run_ok_spec();
+    // Spawn so the hotspot can be cooled from here: any helper the
+    // child starts sits in the child's process group and is killed
+    // with it on the thermal stop.
+    let child = Command::new(env!("CARGO_BIN_EXE_rig"))
+        .current_dir(&fx.work)
+        .env("RIG_SYSFS_ROOT", &fx.sysroot)
+        .env("RIG_JOURNAL_CMD", format!("cat {}", fx.journal.display()))
+        .env("RIG_STEADY_MS", "100")
+        .env("RIG_WAIT_LIMIT_S", "5")
+        .env("RIG_SAMPLE_MS", "5")
+        .args(["run", "spec.json", "--out", "out"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    fx.write_dev("hwmon/hwmon3/temp2_input", "40000\n");
+    let out = child.wait_with_output().unwrap();
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(6),
