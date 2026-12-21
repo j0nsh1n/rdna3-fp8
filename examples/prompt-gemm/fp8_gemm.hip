@@ -12,7 +12,8 @@
 // NaN codes (0x7F, 0xFF) make the whole output row NaN, as in llama.cpp: a per-word check while staging.
 //
 // Usage: fp8_gemm <N> [M K reps plain|nan|bench variant...]; "nan" plants 0x7F in row 5 and 0xFF in the last row,
-// which must be NaN in every column while no other output is. "bench" times hipBLAS first, then the named variants.
+// which must be NaN in every column while no other output is. "bench" times hipBLAS first, then the named variants;
+// "bench-nohipblas" times only the named variants (for a ROCm without rocBLAS kernels for gfx1100).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -791,7 +792,8 @@ int main(int argc, char ** argv) {
     const int K = argc > 3 ? std::atoi(argv[3]) : 14336;
     const int reps = argc > 4 ? std::atoi(argv[4]) : 50;
     const bool nan_mode = argc > 5 && std::strcmp(argv[5], "nan") == 0;
-    const bool bench = argc > 5 && std::strcmp(argv[5], "bench") == 0;
+    const bool no_hipblas = argc > 5 && std::strcmp(argv[5], "bench-nohipblas") == 0;
+    const bool bench = argc > 5 && (std::strcmp(argv[5], "bench") == 0 || no_hipblas);
     std::vector<const Var *> sel;
     for (int a = 6; a < argc; ++a) {
         if (std::strcmp(argv[a], "all") == 0) {
@@ -920,7 +922,7 @@ int main(int argc, char ** argv) {
     }
 
     // hipBLAS baselines on the same shape: FP16 weights/activations, as llama.cpp's F16 path on RDNA 3 feeds it.
-    {
+    if (!no_hipblas) {
         std::vector<_Float16> h16((size_t) M * K);
         std::normal_distribution<float> wd(0.0f, 0.05f);
         for (auto & h : h16) {
@@ -972,6 +974,10 @@ int main(int argc, char ** argv) {
         CHECK(hipFree(c16));
         CHECK(hipFree(c32));
         hipblasDestroy(h);
+    }
+    if (no_hipblas) {
+        CHECK(hipDeviceSynchronize());
+        rig_timed_start();
     }
     const Timing tc = time_fn(conv, reps);
     std::printf("RESULT M=%d N=%d K=%d act-convert %.1f us\n", M, N, K, tc.med_us);
