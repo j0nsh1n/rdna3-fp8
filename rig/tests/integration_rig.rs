@@ -944,7 +944,7 @@ fn garbled_hotspot() {
     let fx = Fx::new("garbled_hotspot");
     fx.write_dev("hwmon/hwmon3/temp2_input", "x\n");
     fx.stub(
-        "date +%s%3N > child_start.txt\n\
+        "date +%s%3N >> child_start.txt\n\
          printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
          printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
          printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
@@ -968,7 +968,10 @@ fn garbled_hotspot() {
     std::thread::sleep(Duration::from_millis(350));
     fx.write_dev("hwmon/hwmon3/temp2_input", "40000\n");
     let out = child.wait_with_output().unwrap();
-    let child_start_ms: i64 = fs::read_to_string(fx.work.join("child_start.txt"))
+    let child_start_text = fs::read_to_string(fx.work.join("child_start.txt")).unwrap();
+    let child_start_ms: i64 = child_start_text
+        .lines()
+        .next()
         .unwrap()
         .trim()
         .parse()
