@@ -6,7 +6,9 @@
 //   gap:    from the end of the first launch to the first wave of the second;
 //   second: span of the second launch, and its read rate;
 //   wall:   host clock per launch over 20 launches back to back and one sync, and the read rate it gives.
-// Usage: launch_gap [MiB] [reps]   (defaults 1024 40)
+// With spin_us > 0 the first launch reads none of the buffer and only spins for spin_us, to test whether the run time
+// of the launch before a read is what slows the read.
+// Usage: launch_gap [MiB] [reps] [spin_us]   (defaults 1024 40 0)
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -45,6 +47,17 @@ __global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned *
     }
 }
 
+// One block, so its waves run at once and the launch lasts about `ticks`.
+__global__ void spin_kernel(unsigned long long ticks, unsigned long long * t) {
+    const unsigned long long t0 = wall_clock64();
+    while (wall_clock64() - t0 < ticks) {
+    }
+    if (threadIdx.x % warpSize == 0) {
+        atomicMin(&t[0], t0);
+        atomicMax(&t[1], wall_clock64());
+    }
+}
+
 static double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
@@ -53,8 +66,12 @@ static double median(std::vector<double> v) {
 int main(int argc, char ** argv) {
     const size_t bytes = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1024ull) << 20;
     const int reps = argc > 2 ? std::atoi(argv[2]) : 40;
-    if (bytes == 0 || reps < 1) {
-        std::fprintf(stderr, "usage: %s [MiB] [reps]\n", argv[0]);
+    // Parsed strictly: a typo must not silently turn spin mode into read mode.
+    char * end = nullptr;
+    const long spin_us = argc > 3 ? std::strtol(argv[3], &end, 10) : 0;
+    const bool spin_ok = argc <= 3 || (end != argv[3] && *end == '\0' && spin_us >= 0 && spin_us <= 10000000);
+    if (bytes == 0 || reps < 1 || !spin_ok) {
+        std::fprintf(stderr, "usage: %s [MiB] [reps] [spin_us]\n", argv[0]);
         return 2;
     }
     hipDeviceProp_t prop;
@@ -66,7 +83,8 @@ int main(int argc, char ** argv) {
     const size_t n = bytes / sizeof(uint4);
     const int block = 256;
     const int grid = prop.multiProcessorCount * 32;
-    std::printf("device %s (%s), buffer %zu MiB, %d reps\n", prop.name, prop.gcnArchName, bytes >> 20, reps);
+    std::printf("device %s (%s), buffer %zu MiB, %d reps, first launch %s\n", prop.name, prop.gcnArchName, bytes >> 20,
+                reps, spin_us > 0 ? "spins" : "reads");
 
     uint4 * src;
     unsigned * sink;
@@ -81,7 +99,11 @@ int main(int argc, char ** argv) {
     std::vector<double> first_us, gap_us, second_us;
     for (int r = 0; r < reps + 5; ++r) {
         CHECK(hipMemcpy(t, init, sizeof(init), hipMemcpyHostToDevice));
-        read_kernel<<<grid, block>>>(src, n, sink, 0, t, 0);
+        if (spin_us > 0) {
+            spin_kernel<<<1, block>>>((unsigned long long) spin_us * 100, t);
+        } else {
+            read_kernel<<<grid, block>>>(src, n, sink, 0, t, 0);
+        }
         read_kernel<<<grid, block>>>(src, n, sink, 0, t, 2);
         CHECK(hipGetLastError());
         CHECK(hipDeviceSynchronize());
@@ -106,7 +128,12 @@ int main(int argc, char ** argv) {
     }
 
     const double first = median(first_us), gap = median(gap_us), second = median(second_us), wall = median(wall_us);
-    std::printf("first %.1f us = %.1f GB/s   gap %.1f us   second %.1f us = %.1f GB/s   wall %.1f us = %.1f GB/s\n", first,
-                bytes / (first * 1e3), gap, second, bytes / (second * 1e3), wall, bytes / (wall * 1e3));
+    if (spin_us > 0) {
+        std::printf("first %.1f us (spin)", first);
+    } else {
+        std::printf("first %.1f us = %.1f GB/s", first, bytes / (first * 1e3));
+    }
+    std::printf("   gap %.1f us   second %.1f us = %.1f GB/s   wall %.1f us = %.1f GB/s\n", gap, second,
+                bytes / (second * 1e3), wall, bytes / (wall * 1e3));
     return 0;
 }
