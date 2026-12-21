@@ -1,0 +1,112 @@
+// Where the time of one big read launch goes. The read kernel is the one in bandwidth.hip, plus clock stamps: each
+// wave records s_memrealtime (100 MHz) when it starts and when it ends, so the span from the first wave's start to the
+// last wave's end is the time the shader ran. Two launches run back to back in one stream after an idle moment.
+// Prints, as medians:
+//   first:  span of the first launch, and the read rate over it;
+//   gap:    from the end of the first launch to the first wave of the second;
+//   second: span of the second launch, and its read rate;
+//   wall:   host clock per launch over 20 launches back to back and one sync, and the read rate it gives.
+// Usage: launch_gap [MiB] [reps]   (defaults 1024 40)
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(x)                                                                              \
+    do {                                                                                      \
+        hipError_t e_ = (x);                                                                  \
+        if (e_ != hipSuccess) {                                                               \
+            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
+
+// t[slot] gets the earliest wave start, t[slot + 1] the latest wave end.
+__global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned * __restrict__ sink, unsigned guard,
+                            unsigned long long * t, int slot) {
+    // Every wave stamps its own start: the waves of one block need not start together.
+    if (threadIdx.x % warpSize == 0) {
+        atomicMin(&t[slot], wall_clock64());
+    }
+    unsigned acc = 0;
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        uint4 v = src[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (threadIdx.x % warpSize == 0) {
+        atomicMax(&t[slot + 1], wall_clock64());
+    }
+    if (guard != 0 && acc == 0xdeadbeefu) {
+        *sink = acc;
+    }
+}
+
+static double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+int main(int argc, char ** argv) {
+    const size_t bytes = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1024ull) << 20;
+    const int reps = argc > 2 ? std::atoi(argv[2]) : 40;
+    if (bytes == 0 || reps < 1) {
+        std::fprintf(stderr, "usage: %s [MiB] [reps]\n", argv[0]);
+        return 2;
+    }
+    hipDeviceProp_t prop;
+    CHECK(hipGetDeviceProperties(&prop, 0));
+    if (std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0) {
+        std::fprintf(stderr, "needs gfx1100, found %s\n", prop.gcnArchName);
+        return 1;
+    }
+    const size_t n = bytes / sizeof(uint4);
+    const int block = 256;
+    const int grid = prop.multiProcessorCount * 32;
+    std::printf("device %s (%s), buffer %zu MiB, %d reps\n", prop.name, prop.gcnArchName, bytes >> 20, reps);
+
+    uint4 * src;
+    unsigned * sink;
+    unsigned long long * t;
+    CHECK(hipMalloc(&src, bytes));
+    CHECK(hipMalloc(&sink, sizeof(unsigned)));
+    CHECK(hipMalloc(&t, 4 * sizeof(unsigned long long)));
+    CHECK(hipMemset(src, 0, bytes));
+
+    const unsigned long long init[4] = {~0ull, 0, ~0ull, 0};
+    unsigned long long h[4];
+    std::vector<double> first_us, gap_us, second_us;
+    for (int r = 0; r < reps + 5; ++r) {
+        CHECK(hipMemcpy(t, init, sizeof(init), hipMemcpyHostToDevice));
+        read_kernel<<<grid, block>>>(src, n, sink, 0, t, 0);
+        read_kernel<<<grid, block>>>(src, n, sink, 0, t, 2);
+        CHECK(hipGetLastError());
+        CHECK(hipDeviceSynchronize());
+        CHECK(hipMemcpy(h, t, sizeof(h), hipMemcpyDeviceToHost));
+        if (r >= 5) {  // the first five are warm-ups
+            first_us.push_back((h[1] - h[0]) / 100.0);
+            gap_us.push_back((h[2] - h[1]) / 100.0);
+            second_us.push_back((h[3] - h[2]) / 100.0);
+        }
+    }
+
+    std::vector<double> wall_us;
+    for (int r = 0; r < 7; ++r) {
+        CHECK(hipDeviceSynchronize());
+        const auto a = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) {
+            read_kernel<<<grid, block>>>(src, n, sink, 0, t, 0);
+        }
+        CHECK(hipGetLastError());
+        CHECK(hipDeviceSynchronize());
+        wall_us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 20);
+    }
+
+    const double first = median(first_us), gap = median(gap_us), second = median(second_us), wall = median(wall_us);
+    std::printf("first %.1f us = %.1f GB/s   gap %.1f us   second %.1f us = %.1f GB/s   wall %.1f us = %.1f GB/s\n", first,
+                bytes / (first * 1e3), gap, second, bytes / (second * 1e3), wall, bytes / (wall * 1e3));
+    return 0;
+}

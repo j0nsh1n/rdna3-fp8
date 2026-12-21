@@ -810,8 +810,8 @@ int main(int argc, char ** argv) {
     if (sel.empty() && !bench) {
         sel.push_back(find_var("v1"));
     }
-    if (M % 256 != 0 || K % 128 != 0 || N < 1) {
-        std::fprintf(stderr, "need M %% 256 == 0, K %% 128 == 0, N >= 1\n");
+    if (M % 256 != 0 || K % 128 != 0 || N < 1 || reps < 1) {
+        std::fprintf(stderr, "need M %% 256 == 0, K %% 128 == 0, N >= 1, reps >= 1\n");
         return 2;
     }
     const int Np = (N + 255) / 256 * 256;

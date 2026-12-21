@@ -79,6 +79,7 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < reps; ++i) {
         CHECK(hipEventRecord(t0));
         run();
+        CHECK(hipGetLastError());
         CHECK(hipEventRecord(t1));
         CHECK(hipEventSynchronize(t1));
         float m;
