@@ -94,8 +94,9 @@ int main(int argc, char ** argv) {
 
     hipDeviceProp_t prop;
     CHECK(hipGetDeviceProperties(&prop, 0));
-    std::printf("device %s (%s), %d CUs, buffer %zu MiB, fill=%s, %d reps\n", prop.name, prop.gcnArchName,
-                prop.multiProcessorCount, bytes >> 20, fill, reps);
+    std::printf("device %s (%s), %d CUs, buffer %zu MiB, %d reps\n", prop.name, prop.gcnArchName,
+                prop.multiProcessorCount, bytes >> 20, reps);
+    std::printf("fill %s\n", fill);
 
     uint4 *src, *dst;
     unsigned * sink;

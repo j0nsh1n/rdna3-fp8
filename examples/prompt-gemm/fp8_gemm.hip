@@ -946,13 +946,19 @@ int main(int argc, char ** argv) {
         const __half a16 = __float2half(1.0f), b16 = __float2half(0.0f);
         const float a32 = 1.0f, b32 = 0.0f;
         auto g16 = [&] {
-            hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a16, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b16, c16,
+            return hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a16, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b16, c16,
                           HIPBLAS_R_16F, M, HIPBLAS_COMPUTE_16F, HIPBLAS_GEMM_DEFAULT);
         };
         auto g32 = [&] {
-            hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a32, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b32, c32,
+            return hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N, K, &a32, w16, HIPBLAS_R_16F, K, y16, HIPBLAS_R_16F, K, &b32, c32,
                           HIPBLAS_R_32F, M, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
         };
+        // A rejected call queues no work but still times as fast; check each status once before timing.
+        if (g16() != HIPBLAS_STATUS_SUCCESS || g32() != HIPBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "hipblasGemmEx failed\n");
+            return 1;
+        }
+        CHECK(hipDeviceSynchronize());
         rig_timed_start();
         const Timing t16 = time_fn(g16, reps), t32 = time_fn(g32, reps);
         std::printf("RESULT M=%d N=%d K=%d hipblas16F %.1f us %.2f TF (batch %.1f) | hipblas32F %.1f us %.2f TF (batch %.1f)\n", M, N, K,

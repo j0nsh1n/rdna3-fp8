@@ -85,8 +85,8 @@ hipcc -O3 -std=c++17 --offload-arch=gfx1100 bandwidth/bandwidth.hip -o bandwidth
 ./bandwidth [MiB per buffer] [fill zero|random] [reps]
 ```
 
-Defaults are 1024 MiB, `zero` fill and 50 reps, so the old command line behaves as before (the header line now also
-prints `fill=`). `random` fills the source buffer with a fixed-seed pseudo-random pattern in which no 16-byte word
+Defaults are 1024 MiB, `zero` fill and 50 reps, so the old command line prints the same lines as before, plus a
+`fill zero` line. `random` fills the source buffer with a fixed-seed pseudo-random pattern in which no 16-byte word
 is all zero (checked on a copy read back from the card before timing); the destination stays zeroed. Use buffers
 much larger than the 80 MB Infinity Cache, or the numbers will be too high.
 

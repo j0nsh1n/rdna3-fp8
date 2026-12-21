@@ -429,6 +429,8 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < 10; ++i) {
         run();
     }
+    // The warm-ups are queued asynchronously; wait for them so the clock window starts with the timed launches.
+    CHECK(hipDeviceSynchronize());
     rig_timed_start();
     std::vector<float> ms;
     for (int i = 0; i < reps; ++i) {
