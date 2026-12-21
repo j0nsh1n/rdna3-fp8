@@ -1,0 +1,12 @@
+{
+  "name": "gemm-f128x128x64_w4x2-8192x3072x512",
+  "argv": ["build/rig-bin/fp8_gemm", "512", "8192", "3072", "200", "plain", "f128x128x64_w4x2"],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 300,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "f128x128x64_w4x2_us", "unit": "us"},
+    {"name": "f128x128x64_w4x2_tflops", "unit": "TFLOPS"}
+  ]
+}
