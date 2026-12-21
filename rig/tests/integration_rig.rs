@@ -1421,3 +1421,227 @@ fn median_even_count_repeats() {
     assert_code(&out, 0);
     assert_eq!(summary_of(&fx.out())["metrics"][0]["median"], 115.0);
 }
+
+// ---- Section 4: review fixes (A2) ----
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+#[test]
+fn stdout_flood_no_lost_lines() {
+    let fx = Fx::new("stdout_flood_no_lost_lines");
+    // The delayed writer holds stdout past the direct child's exit, so
+    // the final lines are sent while the reader is being joined.
+    fx.stub(
+        "(sleep 0.4; printf 'RIG mark=timed-start\\n'; sleep 0.05; \
+         printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'; \
+         printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'; \
+         printf 'RIG mark=timed-end\\n') &\n\
+         awk 'BEGIN{for(i=0;i<20000;i++) printf \"line-%d\\n\", i}'",
+    );
+    fx.spec_default();
+    let out = fx.run_ok_spec();
+    assert_code(&out, 0);
+    let text = fs::read_to_string(fx.out().join("stdout-1.txt")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 20_004, "every stdout line kept");
+    assert_eq!(lines[0], "line-0");
+    assert_eq!(lines[19_999], "line-19999");
+    assert_eq!(lines[20_000], "RIG mark=timed-start");
+    assert_eq!(lines[20_003], "RIG mark=timed-end");
+    assert_eq!(status_kind(&repeat_json(&fx.out(), 1)), "Ok");
+}
+
+#[test]
+fn thermal_after_stdout_close() {
+    let fx = Fx::new("thermal_after_stdout_close");
+    let junction = fx
+        .dev_path("hwmon/hwmon3/temp2_input")
+        .display()
+        .to_string();
+    let body = format!(
+        "c=0; if [ -f count ]; then c=$(cat count); fi; c=$((c+1)); echo $c > count\n\
+         printf 'RIG mark=timed-start\\n'\n\
+         if [ $c -eq 1 ]; then printf '96000\\n' > '{junction}'; (sleep 0.4; printf '40000\\n' > '{junction}') >/dev/null 2>&1 & exec >&-; sleep 30; fi\n\
+         sleep 0.05\n\
+         printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG mark=timed-end\\n'"
+    );
+    fx.stub(&body);
+    fx.spec_default_timeout(8);
+    let started = Instant::now();
+    let out = fx.run_ok_spec();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "thermal stop after stdout close must return well before timeout_s, took {elapsed:?}"
+    );
+    assert_code(&out, 0);
+    let repeat = repeat_json(&fx.out(), 1);
+    assert_eq!(status_kind(&repeat), "Void");
+    let reason = repeat["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("thermal") || reason.contains("96000"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn unwritable_out_dir_exits_1() {
+    if is_root() {
+        eprintln!("skipping unwritable_out_dir_exits_1: running as root");
+        return;
+    }
+    let fx = Fx::new("unwritable_out_dir_exits_1");
+    fx.good_stub();
+    fx.spec_default();
+    let locked = fx.work.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = fx.run(&["run", "spec.json", "--out", "locked"]);
+    let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+    assert_code(&out, 1);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("locked") || text.contains("stderr-1") || text.contains("repeat-"),
+        "message must name the file: {text}"
+    );
+}
+
+#[test]
+fn grandchild_killed_on_timeout_no_hang() {
+    let fx = Fx::new("grandchild_killed_on_timeout_no_hang");
+    fx.stub("echo $$ > shell_pid.txt\nsleep 600 & echo $! > gc_pid.txt\nprintf 'RIG mark=timed-start\\n'\nsleep 30");
+    fx.spec_default_timeout(2);
+    let started = Instant::now();
+    let out = fx.run_ok_spec();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "rig must not hang on a grandchild holding stdout, took {elapsed:?}"
+    );
+    assert_code(&out, 4);
+    let repeat = repeat_json(&fx.out(), 1);
+    assert_eq!(status_kind(&repeat), "Failed");
+    assert!(repeat["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("timed out"));
+    let gc_pid: i64 = fs::read_to_string(fx.work.join("gc_pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !Path::new(&format!("/proc/{gc_pid}")).exists(),
+        "grandchild pid {gc_pid} still alive"
+    );
+}
+
+#[test]
+fn journal_shrinks_exit11() {
+    let fx = Fx::new("journal_shrinks_exit11");
+    fs::write(
+        &fx.journal,
+        "amdgpu 0000:03:00.0: GPU reset begin\namdgpu 0000:03:00.0: GPU reset begin\n",
+    )
+    .unwrap();
+    let body = format!(
+        "printf '' > '{}'\n\
+         printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
+         printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG mark=timed-end\\n'",
+        fx.journal.display()
+    );
+    fx.stub(&body);
+    fx.spec_default();
+    let out = fx.run_ok_spec();
+    assert_code(&out, 11);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("journal shrank; cannot prove no fault"),
+        "{text}"
+    );
+    assert!(!fx.out().join("summary.json").exists());
+}
+
+#[test]
+fn summary_outcome_child_failed() {
+    let fx = Fx::new("summary_outcome_child_failed");
+    let body = "c=0; if [ -f count ]; then c=$(cat count); fi; c=$((c+1)); echo $c > count\n\
+                printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
+                printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\n\
+                printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
+                printf 'RIG mark=timed-end\\n'\n\
+                if [ $c -eq 4 ]; then exit 3; fi";
+    fx.stub(body);
+    fx.spec(
+        5,
+        30,
+        10.0,
+        r#"[{"name": "read_gbps", "unit": "GB/s"}, {"name": "copy_gbps", "unit": "GB/s"}]"#,
+    );
+    let out = fx.run_ok_spec();
+    assert_code(&out, 4);
+    let s = summary_of(&fx.out());
+    assert_eq!(s["outcome"], "child_failed");
+    assert_eq!(s["repeats_target"], 5);
+    assert_eq!(s["repeats_ok"], 3);
+    let md = fs::read_to_string(fx.out().join("summary.md")).unwrap();
+    assert!(md.contains("Outcome: child_failed"), "{md}");
+}
+
+#[test]
+fn summary_outcome_ok_and_results_bad() {
+    let fx = Fx::new("summary_outcome_ok");
+    fx.good_stub();
+    fx.spec_default();
+    assert_code(&fx.run_ok_spec(), 0);
+    let s = summary_of(&fx.out());
+    assert_eq!(s["outcome"], "ok");
+    assert_eq!(s["repeats_target"], 3);
+    assert_eq!(s["repeats_ok"], 3);
+    let md = fs::read_to_string(fx.out().join("summary.md")).unwrap();
+    assert!(md.contains("Outcome: ok"), "{md}");
+
+    let fx = Fx::new("summary_outcome_results_bad");
+    fx.stub_values(&["100", "100", "130"]);
+    fx.spec(3, 30, 10.0, r#"[{"name": "read_gbps", "unit": "GB/s"}]"#);
+    assert_code(&fx.run_ok_spec(), 3);
+    let s = summary_of(&fx.out());
+    assert_eq!(s["outcome"], "results_bad");
+    assert_eq!(s["repeats_target"], 3);
+    assert_eq!(s["repeats_ok"], 3);
+    let md = fs::read_to_string(fx.out().join("summary.md")).unwrap();
+    assert!(md.contains("Outcome: results_bad"), "{md}");
+}
+
+#[test]
+fn metric_malformed_shape_failed() {
+    let fx = Fx::new("metric_malformed_shape_failed");
+    fx.stub(
+        "printf 'RIG mark=timed-start\\n'\nsleep 0.05\n\
+         printf 'RIG metric=read_gbps value=100 value=100 unit=GB/s\\n'\n\
+         printf 'RIG metric=copy_gbps value=100 unit=GB/s\\n'\n\
+         printf 'RIG mark=timed-end\\n'",
+    );
+    fx.spec_default();
+    let out = fx.run_ok_spec();
+    assert_code(&out, 4);
+    assert_eq!(status_kind(&repeat_json(&fx.out(), 1)), "Failed");
+}

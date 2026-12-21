@@ -73,4 +73,26 @@ mod tests {
             assert!(line_is_fault(&line, "0000:03:00.0"), "keyword {kw}");
         }
     }
+
+    #[test]
+    fn fault_word_lists() {
+        for line in [
+            "amdgpu 0000:03:00.0: GPU reset begin!. Source:  1",
+            "amdgpu 0000:03:00.0: MODE1 reset",
+            "amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout, signaled seq=1",
+            "amdgpu 0000:03:00.0: MES might be in unrecoverable state, issue a GPU reset",
+        ] {
+            assert!(line_is_fault(line, "0000:03:00.0"), "must match: {line}");
+        }
+        for line in [
+            "amdgpu 0000:03:00.0: clock preset changed",
+            "amdgpu 0000:03:00.0: power state change",
+            "amdgpu 0000:03:00.0: timeouts_total=3",
+        ] {
+            assert!(
+                !line_is_fault(line, "0000:03:00.0"),
+                "must not match: {line}"
+            );
+        }
+    }
 }

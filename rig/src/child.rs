@@ -313,6 +313,58 @@ mod tests {
     }
 
     #[test]
+    fn parse_end_before_start_same_timestamp_void() {
+        let ls: Vec<(u64, String)> = vec![
+            (10, "RIG mark=timed-end".to_string()),
+            (10, "RIG mark=timed-start".to_string()),
+            (20, "RIG metric=read_gbps value=1 unit=GB/s".to_string()),
+            (20, "RIG metric=copy_gbps value=1 unit=GB/s".to_string()),
+        ];
+        let p = parse_lines(&ls, &spec());
+        assert!(
+            p.marks_error.is_some(),
+            "end before start in line order must void"
+        );
+        assert!(p.window.is_none());
+    }
+
+    #[test]
+    fn parse_malformed_metric_lines_fail() {
+        for bad in [
+            "RIG metric=read_gbps value=1 unit=GB/s extra",
+            "RIG metric=read_gbps value=1 value=2 unit=GB/s",
+            "RIG metric=read_gbps value=1 unit=GB/s value=2",
+            "RIG metric=read_gbps value=1",
+            "RIG metric=read_gbps unit=GB/s",
+            "RIG metric= read_gbps value=1 unit=GB/s",
+            "RIG metric=read_gbps unit=GB/s value=1",
+        ] {
+            let ls = lines(&[
+                "RIG mark=timed-start",
+                bad,
+                "RIG metric=copy_gbps value=1 unit=GB/s",
+                "RIG mark=timed-end",
+            ]);
+            let p = parse_lines(&ls, &spec());
+            assert!(p.metric_error.is_some(), "line {bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn parse_unknown_malformed_metric_ignored() {
+        let ls = lines(&[
+            "RIG mark=timed-start",
+            "RIG metric=zzz value=1 value=2 unit=X",
+            "RIG metric=read_gbps value=1 unit=GB/s",
+            "RIG metric=copy_gbps value=1 unit=GB/s",
+            "RIG mark=timed-end",
+        ]);
+        let p = parse_lines(&ls, &spec());
+        assert!(p.metric_error.is_none(), "{:?}", p.metric_error);
+        assert!(p.marks_error.is_none(), "{:?}", p.marks_error);
+    }
+
+    #[test]
     fn parse_duplicate_fails() {
         let ls = lines(&[
             "RIG mark=timed-start",
