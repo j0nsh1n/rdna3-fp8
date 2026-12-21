@@ -1,0 +1,16 @@
+{
+  "name": "7900xt-oc",
+  "vendor": "0x1002",
+  "device": "0x744c",
+  "od_lines": [
+    "OD_SCLK:",
+    "0: 500Mhz",
+    "1: 3000Mhz",
+    "OD_MCLK:",
+    "0: 97Mhz",
+    "1: 1250MHz",
+    "OD_VDDGFX_OFFSET:",
+    "-25mV"
+  ],
+  "power_cap_w": 330
+}
