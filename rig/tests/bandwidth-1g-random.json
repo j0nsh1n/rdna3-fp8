@@ -1,0 +1,12 @@
+{
+  "name": "bandwidth-1g-random",
+  "argv": ["build/rig-bin/bandwidth", "1024", "random", "50"],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 120,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "read_gbps", "unit": "GB/s"},
+    {"name": "copy_gbps", "unit": "GB/s"}
+  ]
+}

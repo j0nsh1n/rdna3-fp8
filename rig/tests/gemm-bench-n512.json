@@ -1,0 +1,270 @@
+{
+  "name": "gemm-bench-n512",
+  "argv": [
+    "build/rig-bin/fp8_gemm",
+    "512",
+    "4096",
+    "4096",
+    "50",
+    "bench",
+    "all"
+  ],
+  "repeats": 5,
+  "max_spread_pct": 10.0,
+  "timeout_s": 600,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {
+      "name": "hipblas16f_us",
+      "unit": "us"
+    },
+    {
+      "name": "hipblas16f_tflops",
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "hipblas32f_us",
+      "unit": "us"
+    },
+    {
+      "name": "hipblas32f_tflops",
+      "unit": "TFLOPS"
+    },
+    {
+      "name": "actconv_us",
+      "unit": "us"
+    },
+    {
+      "name": "v1_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "v2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_p0_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_b1_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x128x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_4w_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x256x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t256x128x32_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x32_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x32_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x32_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x32_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x32_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_w4x2_nt_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_w4x2_peel_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_w4x2_novs_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x128x64_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f64x128x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x128x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x128x64_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "f128x256x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x128x128x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x128x128x64_s3_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x128x128x64_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x128x128x64_s6_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x64x128x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "x64x128x64_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r128x128x64_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r128x256x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r64x128x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r128x128x64_p16_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "r128x128x64_p0_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "dg1_noload_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "dg2_nowiden_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "dg3_nocompute_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x128x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x64_b1_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t256x128x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x256x64_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x64_b2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x128x64_b2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x128_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x128_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x128x128_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x64x128_w4x2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t128x128x64_s4_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x64_s2_gemm_us",
+      "unit": "us"
+    },
+    {
+      "name": "t64x64x64_s4_gemm_us",
+      "unit": "us"
+    }
+  ]
+}
