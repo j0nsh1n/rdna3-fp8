@@ -118,6 +118,11 @@ at 1737 GB/s. For memory-bound timing, use weights larger than about 4 x 80 MB o
 
 - Read ceiling 754 GB/s (median, 1 GiB buffers, 16-byte loads). Copy 603 GB/s. The vendor figure is 800 GB/s
   ([examples/bandwidth/bandwidth.hip](examples/bandwidth/bandwidth.hip)).
+  In the December 2026 rerun the same program reads 651 GB/s and copies 579 GB/s at 1 GiB. The read loss very likely
+  does not come from the memory. Inside the shader, a 1 GiB read on an idle card still runs at about 766 GB/s (1.4
+  ms). But a read launch that follows one longer than about 1 ms runs about 0.23 ms slower, and each timed 1 GiB
+  launch follows one. Reads of 256 to 640 MiB per launch still reach about 755 GB/s, and the decode kernel reads 752
+  GB/s. The copy drop is not explained. See [measurements/rerun-2026-12.md](measurements/rerun-2026-12.md).
 - 84 compute units (42 WGPs). Small layers leave most of the card idle. In the 3B model the K and V matrices are
   1024 x 3072. With 4 rows per warp the decode kernel had only 64 blocks for 84 compute units. At 512 prompt columns
   that layer is only 32 tiles of 128 x 128.
@@ -268,6 +273,9 @@ weight conversion):
 The small K/V shape is about 10 % behind. The prototype went through register prefetch with double buffering (7 to 13 %
 faster) and then a configurable version with about 50 tile variants and a hipBLAS baseline in the same harness.
 Prototype: [examples/prompt-gemm/fp8_gemm.hip](examples/prompt-gemm/fp8_gemm.hip).
+
+In the December 2026 rerun the kernel in the table took 344, 154, 378 and 61 us for the four shapes. The hipBLAS column
+could not be rerun ([measurements/rerun-2026-12.md](measurements/rerun-2026-12.md)).
 
 ### e. Avoiding the FP16 overflow
 
