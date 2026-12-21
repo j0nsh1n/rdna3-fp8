@@ -251,6 +251,21 @@ static float e4m3_to_float(uint8_t x) {
     return x & 0x80 ? -v : v;
 }
 
+static void rig_timed_start() {
+    std::printf("RIG mark=timed-start\n");
+    std::fflush(stdout);
+}
+
+static void rig_timed_end() {
+    std::printf("RIG mark=timed-end\n");
+    std::fflush(stdout);
+}
+
+static void rig_metric(const char * name, double value, const char * unit) {
+    std::printf("RIG metric=%s value=%.6g unit=%s\n", name, value, unit);
+    std::fflush(stdout);
+}
+
 struct Buffers {
     const uint8_t * w;
     const float * y;
@@ -414,6 +429,7 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < 10; ++i) {
         run();
     }
+    rig_timed_start();
     std::vector<float> ms;
     for (int i = 0; i < reps; ++i) {
         CHECK(hipEventRecord(t0));
@@ -424,10 +440,14 @@ int main(int argc, char ** argv) {
         CHECK(hipEventElapsedTime(&m, t0, t1));
         ms.push_back(m);
     }
+    rig_timed_end();
     std::sort(ms.begin(), ms.end());
     const double med = ms[ms.size() / 2] * 1e3;
     std::printf("median %.2f us (min %.2f, p90 %.2f), weight read %.1f GB/s\n", med, ms.front() * 1e3,
                 ms[ms.size() * 9 / 10] * 1e3, (double) M * K / (med * 1e3));
+    rig_metric("median_us", med, "us");
+    rig_metric("p90_us", ms[ms.size() * 9 / 10] * 1e3, "us");
+    rig_metric("weight_gbps", (double) M * K / (med * 1e3), "GB/s");
     return nan_missing == 0 && nan_unexpected == 0 ? 0 : 1;
 }
 #endif  // FP8_GEMV_NO_MAIN
