@@ -201,6 +201,7 @@ fn sample(t_ms: u64, sclk: u32) -> Sample {
         edge_c: Some(40.0),
         mem_c: Some(45.0),
         busy_pct: Some(90),
+        driver_rate_ms: None,
     }
 }
 

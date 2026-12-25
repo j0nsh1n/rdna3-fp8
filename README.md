@@ -123,6 +123,8 @@ at 1737 GB/s. For memory-bound timing, use weights larger than about 4 x 80 MB o
   ms). But a read launch that follows one longer than about 1 ms runs about 0.23 ms slower, and each timed 1 GiB
   launch follows one. Reads of 256 to 640 MiB per launch still reach about 755 GB/s, and the decode kernel reads 752
   GB/s. The copy drop is not explained. See [measurements/rerun-2026-12.md](measurements/rerun-2026-12.md).
+  On Windows, in another PC, the same card does not show the 0.23 ms loss
+  ([measurements/windows-2026-12.md](measurements/windows-2026-12.md)). Why is not known.
 - 84 compute units (42 WGPs). Small layers leave most of the card idle. In the 3B model the K and V matrices are
   1024 x 3072. With 4 rows per warp the decode kernel had only 64 blocks for 84 compute units. At 512 prompt columns
   that layer is only 32 tiles of 128 x 128.

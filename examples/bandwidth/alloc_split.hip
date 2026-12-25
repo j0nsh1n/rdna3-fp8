@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,31 @@
             std::exit(1);                                                                     \
         }                                                                                     \
     } while (0)
+
+// Start and read one timing. On Linux these are the plain event calls. On Windows hipEventElapsedTime can come out
+// negative or too short, so the host clock times launch to completion there, launch overhead included.
+#ifdef _WIN32
+static std::chrono::steady_clock::time_point host_start;
+#endif
+
+static hipError_t timing_start(hipEvent_t t0) {
+#ifdef _WIN32
+    host_start = std::chrono::steady_clock::now();
+#endif
+    return hipEventRecord(t0);
+}
+
+static hipError_t timing_ms(float * ms, hipEvent_t t0, hipEvent_t t1) {
+#ifdef _WIN32
+    (void) t0;
+    (void) t1;
+    const hipError_t e = hipDeviceSynchronize();
+    *ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - host_start).count();
+    return e;
+#else
+    return hipEventElapsedTime(ms, t0, t1);
+#endif
+}
 
 __global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned * __restrict__ sink, unsigned guard) {
     unsigned acc = 0;
@@ -77,13 +103,13 @@ int main(int argc, char ** argv) {
     std::fflush(stdout);
     std::vector<float> ms;
     for (int i = 0; i < reps; ++i) {
-        CHECK(hipEventRecord(t0));
+        CHECK(timing_start(t0));
         run();
         CHECK(hipGetLastError());
         CHECK(hipEventRecord(t1));
         CHECK(hipEventSynchronize(t1));
         float m;
-        CHECK(hipEventElapsedTime(&m, t0, t1));
+        CHECK(timing_ms(&m, t0, t1));
         ms.push_back(m);
     }
     std::printf("RIG mark=timed-end\n");

@@ -1,0 +1,31 @@
+{
+  "name": "7900xt-win-oc",
+  "vendor": "0x1002",
+  "device": "0x744c",
+  "od_lines": [
+    "tuning: changed",
+    "core_max_mhz: 3000",
+    "core_min_mhz: 500",
+    "memory_max_mhz: 2500",
+    "power_limit_pct: 15",
+    "memory_timing: 0",
+    "od8_15: 1",
+    "od8_16: 0",
+    "od8_17: 0",
+    "od8_18: 0",
+    "od8_19: 30",
+    "od8_20: 23",
+    "od8_21: 50",
+    "od8_22: 38",
+    "od8_23: 54",
+    "od8_24: 53",
+    "od8_25: 58",
+    "od8_26: 68",
+    "od8_27: 65",
+    "od8_28: 100",
+    "od8_35: 55",
+    "od8_36: 3",
+    "voltage_mv: 1075",
+    "current_limit_pct: 0"
+  ]
+}

@@ -1,13 +1,18 @@
 mod card;
 mod child;
+mod events;
 mod faults;
 mod limits;
+mod proc;
 mod report;
 mod sampler;
+mod sensor_cmd;
+mod sensor_lines;
 mod spec;
 mod stats;
 
-use card::CardInfo;
+use card::{Card, CardSource};
+use faults::FaultWatch;
 use report::RepeatRecord;
 use spec::Profile;
 use std::collections::BTreeMap;
@@ -18,37 +23,58 @@ const HELP: &str = "\
 rig - measure a GPU test program on the RX 7900 XT
 
 Usage:
-  rig run <spec.json> [--out DIR] [--repeats N]
+  rig run <spec.json> [--out DIR] [--repeats N] [--profile FILE]
   rig check <profile.json>
   rig --help
 
 run wraps the spec's program for at least 3 fresh runs, records clock,
-power and temperature from sysfs during each timed window, voids runs
-that overheat, stops on driver faults, and writes a run folder with
-manifest.json, repeat-<i>.json, stdout-<i>.txt, stderr-<i>.txt,
-summary.json and summary.md.
+power and temperature during each timed window, voids runs that overheat,
+stops on driver faults, and writes a run folder with manifest.json,
+repeat-<i>.json, stdout-<i>.txt, stderr-<i>.txt, summary.json and
+summary.md.
+  --out DIR       run folder (default build/rig-runs/<UTC time>-<spec name>)
+  --repeats N     good runs wanted, at least 3 (default: from the spec)
+  --profile FILE  use this profile instead of the one the spec names
 
 check only verifies the card and profile (wrong card or settings are
-refused) and prints the card's state. It spawns no child and writes
+refused) and prints the card's state. It starts no test program and writes
 no run folder.
 
+On Linux the card is read from sysfs and driver faults from the kernel
+journal. On Windows, and on Linux when RIG_SENSOR_CMD is set, the card is
+read through a sensor helper and faults from the Windows event log.
+
 Environment:
-  RIG_SYSFS_ROOT   sysfs root (default /); tests point it at a fake tree
-  RIG_JOURNAL_CMD  fault journal command via sh -c
-                   (default: journalctl -k -b -o short-monotonic --no-pager)
-  RIG_SAMPLE_MS    sampler period in ms (default 10)
+  RIG_SAMPLE_MS    sample period in ms (default: the spec's sample_ms,
+                   else 10)
   RIG_STEADY_MS    idle/cool hold time in ms (default 2000)
   RIG_WAIT_LIMIT_S give up waiting for idle/cool after this many seconds
                    (default 600)
+ without a sensor helper:
+  RIG_SYSFS_ROOT   sysfs root (default /); tests point it at a fake tree
+  RIG_JOURNAL_CMD  fault journal command via sh -c
+                   (default: journalctl -k -b -o short-monotonic --no-pager)
+ with a sensor helper (commands run via powershell.exe, on Linux via sh -c):
+  RIG_SENSOR_CMD   sensor helper command (default: rig-sensors.exe next to
+                   rig.exe on Windows, none on Linux)
+  RIG_EVENTLOG_CMD command that prints the event records as XML
+                   (default: wevtutil on the System log)
+  RIG_SENSOR_STALE_MS
+                   a sample older than this counts as missing (default 1000)
+  RIG_EVENT_SETTLE_MS
+                   wait for late event records after a failed, void or last
+                   repeat (default 3000)
 
 Exit codes:
   0  ok
   1  usage or internal error
-  2  refused before start (wrong card/settings, no idle/cool, journal down)
+  2  refused before start (wrong card/settings, no idle/cool, or the
+     journal, event log or sensor helper cannot be read)
   3  results written but a metric has too much spread or too few repeats
   4  child failed (non-zero exit, timeout, or a bad/missing metric)
   6  too many void repeats (3)
-  11 driver fault or reset seen, or the fault journal shrank
+  11 driver fault or reset seen, or the fault journal or event log shrank
+     or was cleared
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +106,7 @@ enum Cli {
         spec_path: PathBuf,
         out: Option<PathBuf>,
         repeats: Option<u32>,
+        profile: Option<PathBuf>,
     },
     Check {
         profile_path: PathBuf,
@@ -101,6 +128,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             let mut spec_path: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
             let mut repeats: Option<u32> = None;
+            let mut profile: Option<PathBuf> = None;
             let mut i = 1;
             while i < args.len() {
                 let a = &args[i];
@@ -122,6 +150,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                         v.parse::<u32>()
                             .map_err(|_| format!("bad --repeats value {v}"))?,
                     );
+                } else if a == "--profile" {
+                    i += 1;
+                    let v = args.get(i).ok_or("--profile needs a file")?;
+                    profile = Some(PathBuf::from(v));
+                } else if let Some(v) = a.strip_prefix("--profile=") {
+                    profile = Some(PathBuf::from(v));
                 } else if a.starts_with('-') {
                     return Err(format!("unknown flag {a}"));
                 } else if spec_path.is_none() {
@@ -136,6 +170,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 spec_path,
                 out,
                 repeats,
+                profile,
             })
         }
         "check" => {
@@ -150,46 +185,32 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
 }
 
-fn run_external(prog: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(prog).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn argv0_sha256(argv0: &str) -> Option<String> {
-    let text = run_external("sha256sum", &[argv0])?;
-    text.split_whitespace().next().map(|s| s.to_string())
-}
-
 fn git_head_and_dirty() -> (Option<String>, Option<bool>) {
-    let head = run_external("git", &["rev-parse", "HEAD"]);
-    let dirty = run_external("git", &["status", "--porcelain"]).map(|s| !s.is_empty());
+    let head = proc::run_external("git", &["rev-parse", "HEAD"]);
+    let dirty = proc::run_external("git", &["status", "--porcelain"]).map(|s| !s.is_empty());
     (head, dirty)
 }
 
-fn wait_idle_cool(card: &CardInfo, origin: Instant) -> Result<(), String> {
+fn wait_idle_cool(card: &Card, origin: Instant) -> Result<(), String> {
     let limit = limits::wait_limit();
-    let steady = limits::steady();
+    let steady_ms = limits::steady_ms();
     let started = Instant::now();
-    let mut since: Option<Instant> = None;
+    let mut gate = card::IdleGate::default();
     loop {
         let t_ms = origin.elapsed().as_millis() as u64;
         let sample = card.sample(t_ms);
-        if card::is_idle_cool(&sample) {
-            let start = *since.get_or_insert_with(Instant::now);
-            if start.elapsed() >= steady {
-                return Ok(());
-            }
-        } else {
-            since = None;
+        if gate.passes(&sample, steady_ms) {
+            return Ok(());
+        }
+        if let Some(e) = card.source_stopped() {
+            return Err(e);
         }
         if started.elapsed() >= limit {
             return Err(format!(
-                "card not idle and cool after {}s (busy {:?}, hotspot {:?}); refusing",
+                "card not idle and cool after {}s (busy {:?}, mean {:.1?} %, hotspot {:?}); refusing",
                 started.elapsed().as_secs(),
                 sample.busy_pct,
+                gate.mean_busy_pct(),
                 sample.hotspot_c
             ));
         }
@@ -200,36 +221,35 @@ fn wait_idle_cool(card: &CardInfo, origin: Instant) -> Result<(), String> {
 fn build_manifest(
     spec: &spec::TestSpec,
     profile: &Profile,
-    card: &CardInfo,
-    fault_baseline: usize,
+    card: &Card,
+    faults: &FaultWatch,
     start: SystemTime,
     end: SystemTime,
 ) -> serde_json::Value {
     let (git_head, git_dirty) = git_head_and_dirty();
-    serde_json::json!({
+    let mut manifest = serde_json::json!({
         "spec": spec,
         "profile": profile,
         "argv0": spec.argv.first().cloned().unwrap_or_default(),
-        "argv0_sha256": spec.argv.first().and_then(|a| argv0_sha256(a)),
-        "uname_r": run_external("uname", &["-r"]),
+        "argv0_sha256": spec.argv.first().and_then(|a| proc::program_sha256(a)),
+        "uname_r": proc::kernel_release(),
         "git_head": git_head,
         "git_dirty": git_dirty,
-        "card": {
-            "pci_address": card.pci_address,
-            "vendor": card.vendor,
-            "device": card.device,
-            "subsystem_vendor": card.subsystem_vendor,
-            "subsystem_device": card.subsystem_device,
-            "vbios_version": card.vbios_version,
-            "pp_od_clk_voltage": card.od_text,
-            "power1_cap": card.power_cap(),
-            "power1_cap_raw": card.power_cap_raw,
-            "power_source": card.power_source,
-        },
-        "fault_baseline": fault_baseline,
+        "card": card.manifest_json(),
+        "fault_baseline": faults.baseline(),
         "start_utc": report::format_iso(start),
         "end_utc": report::format_iso(end),
-    })
+    });
+    if let Some((before, after)) = faults.link_errors() {
+        manifest["link_errors"] = serde_json::json!({"before": before, "after": after});
+    }
+    if spec.sample_ms.is_some() {
+        manifest["sample_ms"] = limits::sample_ms(spec.sample_ms).into();
+    }
+    if let Some(version) = proc::os_version() {
+        manifest["os_version"] = version.into();
+    }
+    manifest
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,9 +257,9 @@ fn write_summary_and_manifest(
     dir: &Path,
     spec: &spec::TestSpec,
     profile: &Profile,
-    card: &CardInfo,
+    card: &Card,
     records: &[RepeatRecord],
-    fault_baseline: usize,
+    faults: &FaultWatch,
     start: SystemTime,
     with_summary: bool,
     outcome: Option<&str>,
@@ -276,14 +296,7 @@ fn write_summary_and_manifest(
             repeats_ok,
         )?;
     }
-    let manifest = build_manifest(
-        spec,
-        profile,
-        card,
-        fault_baseline,
-        start,
-        SystemTime::now(),
-    );
+    let manifest = build_manifest(spec, profile, card, faults, start, SystemTime::now());
     report::write_json(&dir.join("manifest.json"), &manifest)?;
     Ok(summaries)
 }
@@ -296,48 +309,56 @@ fn cmd_check(profile_path: &Path) -> Outcome {
             return Outcome::UsageOrInternal;
         }
     };
-    let root = card::sysfs_root();
-    let found = match card::find_card(&root, &profile) {
+    let source = CardSource::from_env();
+    if let Err(e) = source.check_power_cap(&profile) {
+        eprintln!("rig check: {}: {e}", profile_path.display());
+        return Outcome::UsageOrInternal;
+    }
+    let origin = Instant::now();
+    let found = match source.open(&profile, origin, limits::sample_ms(None)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("rig check: refused: {e}");
             return Outcome::Refused;
         }
     };
-    if let Err(e) = card::check_profile(&found, &profile) {
+    if let Err(e) = found.check_profile(&profile) {
         eprintln!("rig check: refused: {e}");
         return Outcome::Refused;
     }
-    let journal = faults::journal_cmd();
-    let baseline = match faults::count_faults(&found.pci_address, &journal) {
-        Ok(n) => n,
+    let faults = match FaultWatch::start(&found) {
+        Ok(f) => f,
         Err(e) => {
             eprintln!("rig check: refused: {e}");
             return Outcome::Refused;
         }
     };
-    let origin = Instant::now();
     if let Err(e) = wait_idle_cool(&found, origin) {
         eprintln!("rig check: refused: {e}");
         return Outcome::Refused;
     }
     let sample = found.sample(origin.elapsed().as_millis() as u64);
-    println!("card: {}", found.pci_address);
-    println!("vendor/device: {} {}", found.vendor, found.device);
-    println!("profile: {} matches", profile.name);
-    println!("power1_cap: {:?}", found.power_cap());
-    println!("faults so far: {baseline}");
+    found.print_settings(&profile.name);
+    println!("faults so far: {}", faults.baseline());
+    if let Some((_, link_errors)) = faults.link_errors() {
+        println!("corrected PCIe errors so far: {link_errors}");
+    }
     println!("busy_pct: {:?}", sample.busy_pct);
     println!("sclk_mhz: {:?}", sample.sclk_mhz);
     println!("mclk_mhz: {:?}", sample.mclk_mhz);
-    println!("power_w ({:?}): {:?}", found.power_source, sample.power_w);
+    println!("power_w ({:?}): {:?}", found.power_source(), sample.power_w);
     println!("hotspot_c: {:?}", sample.hotspot_c);
     println!("edge_c: {:?}", sample.edge_c);
     println!("mem_c: {:?}", sample.mem_c);
     Outcome::Ok
 }
 
-fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>) -> Outcome {
+fn cmd_run(
+    spec_path: &Path,
+    out_arg: Option<PathBuf>,
+    repeats_cli: Option<u32>,
+    profile_arg: Option<PathBuf>,
+) -> Outcome {
     let loaded = match spec::load_spec(spec_path) {
         Ok(s) => s,
         Err(e) => {
@@ -352,7 +373,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             return Outcome::UsageOrInternal;
         }
     };
-    let profile_path = PathBuf::from(&loaded.profile);
+    let profile_path = profile_arg.unwrap_or_else(|| PathBuf::from(&loaded.profile));
     let profile = match spec::load_profile(&profile_path) {
         Ok(p) => p,
         Err(e) => {
@@ -360,27 +381,31 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             return Outcome::UsageOrInternal;
         }
     };
-    let root = card::sysfs_root();
-    let found = match card::find_card(&root, &profile) {
+    let source = CardSource::from_env();
+    if let Err(e) = source.check_power_cap(&profile) {
+        eprintln!("rig run: {}: {e}", profile_path.display());
+        return Outcome::UsageOrInternal;
+    }
+    let origin = Instant::now();
+    let sample_ms = limits::sample_ms(loaded.sample_ms);
+    let found = match source.open(&profile, origin, sample_ms) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("rig run: refused: {e}");
             return Outcome::Refused;
         }
     };
-    if let Err(e) = card::check_profile(&found, &profile) {
+    if let Err(e) = found.check_profile(&profile) {
         eprintln!("rig run: refused: {e}");
         return Outcome::Refused;
     }
-    let journal = faults::journal_cmd();
-    let baseline = match faults::count_faults(&found.pci_address, &journal) {
-        Ok(n) => n,
+    let mut faults = match FaultWatch::start(&found) {
+        Ok(f) => f,
         Err(e) => {
             eprintln!("rig run: refused: {e}");
             return Outcome::Refused;
         }
     };
-    let origin = Instant::now();
     if let Err(e) = wait_idle_cool(&found, origin) {
         eprintln!("rig run: refused: {e}");
         return Outcome::Refused;
@@ -395,7 +420,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
     let mut records: Vec<RepeatRecord> = Vec::new();
     let mut ok_count: u32 = 0;
     let mut void_count: usize = 0;
-    let sample_interval = Duration::from_millis(limits::sample_ms());
+    let sample_interval = found.poll_interval(sample_ms);
 
     while ok_count < target {
         if !records.is_empty() {
@@ -407,7 +432,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                     &profile,
                     &found,
                     &records,
-                    baseline,
+                    &faults,
                     start_time,
                     true,
                     Some("refused"),
@@ -424,6 +449,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         let sampler_handle = sampler::SamplerHandle::start(found.clone(), origin, sample_interval);
         let timeout = Duration::from_secs(loaded.timeout_s);
         let raw = child::run_child(&loaded.argv, &stderr_path, origin, timeout, &sampler_handle);
+        let child_ended_ms = origin.elapsed().as_millis() as u64;
         let samples = sampler_handle.stop();
         let raw = match raw {
             Ok(r) => r,
@@ -453,7 +479,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                     &profile,
                     &found,
                     &records,
-                    baseline,
+                    &faults,
                     start_time,
                     true,
                     Some("child_failed"),
@@ -486,14 +512,18 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             .iter()
             .filter_map(|s| s.hotspot_c)
             .any(|h| h >= limits::THERMAL_STOP_C);
+        // A spec names a period only when faster sensor reads would change its result.
+        let fastest_driver_ms = loaded
+            .sample_ms
+            .and_then(|_| samples.iter().filter_map(|s| s.driver_rate_ms).min());
         let clocks = parsed
             .window
             .map(|w| stats::compute_window_stats(&samples, Some(w)));
-        let status = if raw.timed_out {
+        let status = if raw.stopped == Some(child::Stop::TimedOut) {
             report::RepeatStatus::Failed {
                 reason: format!("child timed out after {}s", loaded.timeout_s),
             }
-        } else if raw.thermal_killed || any_thermal {
+        } else if raw.stopped == Some(child::Stop::Thermal) || any_thermal {
             report::RepeatStatus::Void {
                 reason: format!(
                     "hotspot reached {} C (thermal stop {})",
@@ -506,9 +536,16 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                     limits::THERMAL_STOP_C as i32
                 ),
             }
+        } else if raw.stopped == Some(child::Stop::SensorsLost) {
+            report::RepeatStatus::Void {
+                reason: "sensor source stopped".to_string(),
+            }
         } else if raw.status_code != Some(0) {
             report::RepeatStatus::Failed {
-                reason: format!("child exited with status {:?}", raw.status_code),
+                reason: format!(
+                    "child exited with status {}",
+                    proc::describe_exit(raw.status_code)
+                ),
             }
         } else if let Some(reason) = &parsed.marks_error {
             report::RepeatStatus::Void {
@@ -518,6 +555,10 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
             report::RepeatStatus::Failed {
                 reason: reason.clone(),
             }
+        } else if !found.still_reports(child_ended_ms) {
+            report::RepeatStatus::Void {
+                reason: "sensor source stopped before the repeat ended".to_string(),
+            }
         } else if clocks.as_ref().map(|c| c.count).unwrap_or(0) == 0 {
             report::RepeatStatus::Void {
                 reason: "no samples inside the timed window".to_string(),
@@ -525,6 +566,12 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         } else if clocks.as_ref().and_then(|c| c.sclk_median).is_none() {
             report::RepeatStatus::Void {
                 reason: "no usable sclk samples inside the timed window".to_string(),
+            }
+        } else if let Some(rate) = fastest_driver_ms.filter(|r| u64::from(*r) < sample_ms) {
+            report::RepeatStatus::Void {
+                reason: format!(
+                    "the driver sampled every {rate} ms, faster than the {sample_ms} ms the test needs: close other sensor tools"
+                ),
             }
         } else {
             report::RepeatStatus::Ok
@@ -546,19 +593,12 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         }
         records.push(record);
 
-        // Recount faults after every repeat; a failed journal here means
-        // we cannot prove there was no fault.
-        let recount = faults::count_faults(&found.pci_address, &journal);
-        let fault_stop: Option<String> = match recount {
-            Err(e) => Some(format!(
-                "driver fault check failed after repeat {index}: {e}"
-            )),
-            Ok(n) if n > baseline => Some(format!(
-                "driver fault seen after repeat {index} ({n} vs baseline {baseline})"
-            )),
-            Ok(n) if n < baseline => Some("journal shrank; cannot prove no fault".to_string()),
-            Ok(_) => None,
-        };
+        // Recount faults after every repeat; a source that cannot be read
+        // means we cannot prove there was no fault.
+        if !is_ok || ok_count + 1 == target {
+            faults.settle();
+        }
+        let fault_stop = faults.recount(index);
         if let Some(msg) = fault_stop {
             eprintln!("rig run: {msg}");
             if let Err(e) = write_summary_and_manifest(
@@ -567,7 +607,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                 &profile,
                 &found,
                 &records,
-                baseline,
+                &faults,
                 start_time,
                 false,
                 None,
@@ -587,7 +627,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                 &profile,
                 &found,
                 &records,
-                baseline,
+                &faults,
                 start_time,
                 true,
                 Some("child_failed"),
@@ -608,7 +648,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
                     &profile,
                     &found,
                     &records,
-                    baseline,
+                    &faults,
                     start_time,
                     true,
                     Some("too_many_voids"),
@@ -631,7 +671,7 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         &profile,
         &found,
         &records,
-        baseline,
+        &faults,
         start_time,
         true,
         None,
@@ -644,6 +684,9 @@ fn cmd_run(spec_path: &Path, out_arg: Option<PathBuf>, repeats_cli: Option<u32>)
         }
     };
     print_summary(&loaded, &summaries, &records);
+    if let Some((before, after)) = faults.link_errors().filter(|(b, a)| a > b) {
+        println!("corrected PCIe errors during the run: {}", after - before);
+    }
     if summaries.iter().all(|s| s.verdict == stats::Verdict::Ok) {
         Outcome::Ok
     } else {
@@ -683,7 +726,8 @@ fn main() {
             spec_path,
             out,
             repeats,
-        }) => cmd_run(&spec_path, out, repeats),
+            profile,
+        }) => cmd_run(&spec_path, out, repeats, profile),
         Ok(Cli::Check { profile_path }) => cmd_check(&profile_path),
         Err(e) => {
             eprintln!("rig: {e}\n\n{HELP}");

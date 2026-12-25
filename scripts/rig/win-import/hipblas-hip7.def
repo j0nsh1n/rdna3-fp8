@@ -1,0 +1,6 @@
+; The functions fp8_gemm takes from hipBLAS for Windows, ROCm 7 and later.
+LIBRARY hipblas.dll
+EXPORTS
+hipblasCreate
+hipblasDestroy
+hipblasGemmEx

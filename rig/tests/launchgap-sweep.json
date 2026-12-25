@@ -1,0 +1,13 @@
+{
+  "name": "launchgap-sweep",
+  "argv": ["build/rig-bin/launch_gap", "--mode", "sweep", "--reps", "100"],
+  "repeats": 3,
+  "max_spread_pct": 30.0,
+  "timeout_s": 300,
+  "sample_ms": 200,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "base_us", "unit": "us"},
+    {"name": "top_us", "unit": "us"}
+  ]
+}

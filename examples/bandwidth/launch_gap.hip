@@ -9,38 +9,51 @@
 // With spin_us > 0 the first launch reads none of the buffer and only spins for spin_us, to test whether the run time
 // of the launch before a read is what slows the read.
 // Usage: launch_gap [MiB] [reps] [spin_us]   (defaults 1024 40 0)
-#include <hip/hip_runtime.h>
+//        launch_gap --mode chain|sweep|pause [options]   more stamps, more kinds of next launch, RIG lines: see
+//        launch_gap_modes.h
+#include "launch_gap_modes.h"
 
-#include <algorithm>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <vector>
+// clang 20 turns 64-bit atomicMin and atomicMax into compare-and-swap retry loops, which adds traffic to the timed
+// launch. Later compilers pick the single instruction by themselves.
+__device__ __forceinline__ void stamp_min(unsigned long long * p, unsigned long long v) {
+#if defined(__HIP_DEVICE_COMPILE__) && __clang_major__ <= 20
+    asm volatile("global_atomic_min_u64 %0, %1, %2" : : "v"(0), "v"(v), "s"(p) : "memory");
+#else
+    atomicMin(p, v);
+#endif
+}
 
-#define CHECK(x)                                                                              \
-    do {                                                                                      \
-        hipError_t e_ = (x);                                                                  \
-        if (e_ != hipSuccess) {                                                               \
-            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
+__device__ __forceinline__ void stamp_max(unsigned long long * p, unsigned long long v) {
+#if defined(__HIP_DEVICE_COMPILE__) && __clang_major__ <= 20
+    asm volatile("global_atomic_max_u64 %0, %1, %2" : : "v"(0), "v"(v), "s"(p) : "memory");
+#else
+    atomicMax(p, v);
+#endif
+}
 
 // t[slot] gets the earliest wave start, t[slot + 1] the latest wave end.
 __global__ void read_kernel(const uint4 * __restrict__ src, size_t n, unsigned * __restrict__ sink, unsigned guard,
                             unsigned long long * t, int slot) {
     // Every wave stamps its own start: the waves of one block need not start together.
+#if defined(__HIP_DEVICE_COMPILE__) && __clang_major__ <= 20
+    // Left alone, clang 20 waits for t before it reads the clock. That hides a late argument from the stamp.
+    const unsigned long long start = wall_clock64();
+    asm volatile("" : : "s"(t), "s"(slot));
     if (threadIdx.x % warpSize == 0) {
-        atomicMin(&t[slot], wall_clock64());
+        stamp_min(&t[slot], start);
     }
+#else
+    if (threadIdx.x % warpSize == 0) {
+        stamp_min(&t[slot], wall_clock64());
+    }
+#endif
     unsigned acc = 0;
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         uint4 v = src[i];
         acc ^= v.x ^ v.y ^ v.z ^ v.w;
     }
     if (threadIdx.x % warpSize == 0) {
-        atomicMax(&t[slot + 1], wall_clock64());
+        stamp_max(&t[slot + 1], wall_clock64());
     }
     if (guard != 0 && acc == 0xdeadbeefu) {
         *sink = acc;
@@ -53,23 +66,27 @@ __global__ void spin_kernel(unsigned long long ticks, unsigned long long * t) {
     while (wall_clock64() - t0 < ticks) {
     }
     if (threadIdx.x % warpSize == 0) {
-        atomicMin(&t[0], t0);
-        atomicMax(&t[1], wall_clock64());
+        stamp_min(&t[0], t0);
+        stamp_max(&t[1], wall_clock64());
     }
 }
 
-static double median(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
+#ifdef _WIN32
+constexpr long kLongestSpinUs = 100000;  // Windows resets a card that is busy for 2 s
+#else
+constexpr long kLongestSpinUs = 10000000;
+#endif
 
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::strncmp(argv[1], "--", 2) == 0) {
+        return modes_main(argc, argv);
+    }
     const size_t bytes = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1024ull) << 20;
     const int reps = argc > 2 ? std::atoi(argv[2]) : 40;
     // Parsed strictly: a typo must not silently turn spin mode into read mode.
     char * end = nullptr;
     const long spin_us = argc > 3 ? std::strtol(argv[3], &end, 10) : 0;
-    const bool spin_ok = argc <= 3 || (end != argv[3] && *end == '\0' && spin_us >= 0 && spin_us <= 10000000);
+    const bool spin_ok = argc <= 3 || (end != argv[3] && *end == '\0' && spin_us >= 0 && spin_us <= kLongestSpinUs);
     if (bytes == 0 || reps < 1 || !spin_ok) {
         std::fprintf(stderr, "usage: %s [MiB] [reps] [spin_us]\n", argv[0]);
         return 2;

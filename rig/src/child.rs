@@ -1,30 +1,41 @@
+use crate::proc;
 use crate::sampler::SamplerHandle;
 use crate::spec::MetricSpec;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// How long to wait for the end of the child's output after killing it.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 pub struct RawChild {
     pub lines: Vec<(u64, String)>,
     pub status_code: Option<i32>,
-    pub timed_out: bool,
-    pub thermal_killed: bool,
+    pub stopped: Option<Stop>,
 }
 
-fn kill_group(child: &mut Child) {
-    // The child leads its own group (process_group(0)), so -pid is the group.
-    let pgid = format!("-{}", child.id());
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &pgid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
+/// Why the rig ended the child itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    TimedOut,
+    Thermal,
+    SensorsLost,
+}
+
+fn stop_wanted(sampler: &SamplerHandle, started: Instant, timeout: Duration) -> Option<Stop> {
+    if sampler.thermal_hit.load(Ordering::SeqCst) {
+        Some(Stop::Thermal)
+    } else if sampler.sensors_lost.load(Ordering::SeqCst) {
+        Some(Stop::SensorsLost)
+    } else if started.elapsed() >= timeout {
+        Some(Stop::TimedOut)
+    } else {
+        None
+    }
 }
 
 pub fn run_child(
@@ -43,8 +54,8 @@ pub fn run_child(
     let mut cmd = Command::new(&argv[0]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr_file))
-        .process_group(0);
+        .stderr(Stdio::from(stderr_file));
+    proc::isolate(&mut cmd);
     if argv.len() > 1 {
         cmd.args(&argv[1..]);
     }
@@ -78,15 +89,10 @@ pub fn run_child(
     });
 
     let mut lines: Vec<(u64, String)> = Vec::new();
-    let mut timed_out = false;
-    let mut thermal_killed = false;
+    let mut stopped;
     loop {
-        if sampler.thermal_hit.load(Ordering::SeqCst) {
-            thermal_killed = true;
-            break;
-        }
-        if started.elapsed() >= timeout {
-            timed_out = true;
+        stopped = stop_wanted(sampler, started, timeout);
+        if stopped.is_some() {
             break;
         }
         match rx.recv_timeout(Duration::from_millis(5)) {
@@ -101,8 +107,8 @@ pub fn run_child(
             }
         }
     }
-    if timed_out || thermal_killed {
-        kill_group(&mut child);
+    if stopped.is_some() {
+        proc::kill_tree(&mut child);
     }
     // Reap. Also polls thermal/timeout here: stdout may already be
     // closed (Disconnected) while the child is still running.
@@ -110,14 +116,9 @@ pub fn run_child(
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if !thermal_killed && sampler.thermal_hit.load(Ordering::SeqCst) {
-                    thermal_killed = true;
-                }
-                if !timed_out && !thermal_killed && started.elapsed() >= timeout {
-                    timed_out = true;
-                }
-                if timed_out || thermal_killed {
-                    kill_group(&mut child);
+                stopped = stopped.or_else(|| stop_wanted(sampler, started, timeout));
+                if stopped.is_some() {
+                    proc::kill_tree(&mut child);
                     match child.wait() {
                         Ok(s) => break Some(s),
                         Err(_) => break None,
@@ -128,8 +129,16 @@ pub fn run_child(
             Err(_) => break None,
         }
     };
-    let _ = reader.join();
-    // Lines the reader sent at any point, including during join, are
+    // A process the kill did not reach can hold the pipe open, so after a kill the wait has a limit.
+    if stopped.is_some() {
+        let deadline = Instant::now() + PIPE_GRACE;
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    } else {
+        let _ = reader.join();
+    }
+    // Lines the reader sent at any point, including during that wait, are
     // queued in the channel; drain on every path.
     while let Ok(item) = rx.try_recv() {
         lines.push(item);
@@ -137,8 +146,7 @@ pub fn run_child(
     Ok(RawChild {
         lines,
         status_code: status.and_then(|s| s.code()),
-        timed_out,
-        thermal_killed,
+        stopped,
     })
 }
 

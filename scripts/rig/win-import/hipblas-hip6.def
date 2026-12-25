@@ -1,0 +1,7 @@
+; The same for the HIP SDK 6.4. There the hipblasGemmEx of later versions is called hipblasGemmEx_v2, and the plain
+; name is an older function with other argument types.
+LIBRARY hipblas.dll
+EXPORTS
+hipblasCreate
+hipblasDestroy
+hipblasGemmEx == hipblasGemmEx_v2

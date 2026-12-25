@@ -1,0 +1,5 @@
+{"kind":"card","address":"0000:03:00.0","vendor":"0x1002","device":"0x744c","subsystem_vendor":"0x1234","subsystem_device":"0xbeef","vbios_version":"113-EXAMPLE-001","driver_version":"32.0.1.2","power_source":"adl:73 board","supports":["sclk","mclk","power","edge","mem","busy"]}
+{"kind":"setting","line":"tuning: stock"}
+{"kind":"setting","line":"core_max_mhz: 2900"}
+{"kind":"setting","line":"power_limit_pct: 0"}
+{"kind":"ready"}

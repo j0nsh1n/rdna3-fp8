@@ -17,6 +17,9 @@ pub struct TestSpec {
     pub timeout_s: u64,
     pub profile: String,
     pub metrics: Vec<MetricSpec>,
+    /// Sensor period for tests that sensor reads would disturb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +28,9 @@ pub struct Profile {
     pub vendor: String,
     pub device: String,
     pub od_lines: Vec<String>,
-    pub power_cap_w: u64,
+    /// Watts, which only sysfs reports. The sensor helper names its limit in a settings line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_cap_w: Option<u64>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -53,6 +58,9 @@ pub fn validate_spec(spec: &TestSpec) -> Result<(), String> {
     if spec.timeout_s == 0 {
         return Err("spec timeout_s must be positive".to_string());
     }
+    if spec.sample_ms == Some(0) {
+        return Err("spec sample_ms must be positive".to_string());
+    }
     if spec.metrics.is_empty() {
         return Err("spec metrics is empty".to_string());
     }
@@ -78,7 +86,7 @@ pub fn validate_profile(profile: &Profile) -> Result<(), String> {
     if profile.od_lines.is_empty() {
         return Err("profile od_lines is empty".to_string());
     }
-    if profile.power_cap_w == 0 {
+    if profile.power_cap_w == Some(0) {
         return Err("profile power_cap_w must be positive".to_string());
     }
     Ok(())
@@ -102,4 +110,32 @@ pub fn effective_repeats(spec: &TestSpec, cli: Option<u32>) -> Result<u32, Strin
         return Err(format!("repeats {n} is below the minimum of 3"));
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rig's own 10 ms sensor reads keep the link awake, so a spec that looks for link sleep must read slowly.
+    #[test]
+    fn link_sleep_specs_sample_every_200_ms() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let mut link_specs = 0;
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let spec = load_spec(&path).unwrap();
+            if spec.name.starts_with("linkprobe-") || spec.name.starts_with("launchgap-") {
+                assert_eq!(spec.sample_ms, Some(200), "{}", path.display());
+                link_specs += 1;
+            }
+        }
+        assert!(
+            link_specs > 0,
+            "no link sleep spec found in {}",
+            dir.display()
+        );
+    }
 }

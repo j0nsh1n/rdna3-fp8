@@ -49,7 +49,8 @@ hipcc -O3 -std=c++17 --offload-arch=gfx1100 decode-gemv/fp8_gemv.hip -o fp8_gemv
 - `ovf`: plants an activation of 1e5 (above FP16's 65504) in column 0. Variant b must fall back and stay exact.
 
 It prints `RIG mark=timed-start` / `RIG mark=timed-end` around the timed loop (after the warm-ups) and `RIG metric=`
-lines for `median_us`, `p90_us` and `weight_gbps`, with the same values as the printed median line, for the `rig`
+lines for `median_us`, `p90_us` and `weight_gbps`, with the same values as the printed median line, and for `batch_us`,
+the mean time per launch over 100 launches in a row (median of 9 such batches, host clock). They are for the `rig`
 wrapper (`scripts/rig/build-examples.sh` builds it into `build/rig-bin/`).
 
 To see the instruction counts, add `-save-temps` and run `tools/loop_isa.py` on the `.s` file.
@@ -169,8 +170,31 @@ $ ./launch_gap 512 30 1100
 first 1100.5 us (spin)   gap 32.3 us   second 935.2 us = 574.0 GB/s   wall 718.7 us = 747.0 GB/s
 ```
 
-It prints no `RIG` lines. It exits with 2 on a size of 0, fewer than 1 rep, or a spin that is not a whole number from 0
-to 10000000. See [../measurements/rerun-2026-12.md](../measurements/rerun-2026-12.md), section 5.
+This form prints no `RIG` lines. It exits with 2 on a size of 0, fewer than 1 rep, or a spin that is not a whole number
+from 0 to 10000000. A Windows build stops at 100000, because Windows resets a card that stays busy for about 2 s. See
+[../measurements/rerun-2026-12.md](../measurements/rerun-2026-12.md), section 5.
+
+`launch_gap --mode chain|sweep|pause` is a second form for the wrapper. Every wave records four clock stamps, so the
+output says whether the lost time lies before the arguments arrive, in the first read or later, and it prints `RIG`
+lines. Its options are at the top of `bandwidth/launch_gap_modes.h`. The form above is unchanged.
+
+## bandwidth/link_probe.hip
+
+Does the card's path to the PC's memory fall asleep when it is quiet? One wave waits without touching memory, then
+times one read of the PC's memory, many times in one launch. Card memory is timed the same way as a control.
+
+```
+./link_probe [--mode step|edge|long] [--keep US] [--csv FILE]
+```
+
+`step` waits on both sides of 1 ms, `edge` looks for the exact wait, and `long` goes from 0 to 600 ms. The other options
+and the exit codes are at the top of the file. It prints a verdict (`present`, `absent`, `early`, `noisy` or `unclear`),
+one line per wait, and `RIG` lines. It compiles, and its logic passes `scripts/rig/sim-check.sh` against a made-up card.
+It has run on the real card on Windows
+([../measurements/windows-2026-12.md](../measurements/windows-2026-12.md)), not yet on Linux.
+
+Build both programs with `scripts/rig/build-examples.sh`, not by hand. A compiler can move a clock stamp across a wait,
+and `tools/check_stamp_order.py` checks the machine code of every build.
 
 ## pytorch/fp8_linear.py and pytorch/fp8_ext.hip
 

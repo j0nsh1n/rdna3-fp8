@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1049,24 +1051,75 @@ fn fresh_process_per_repeat() {
     assert_eq!(uniq.len(), 3, "3 distinct PIDs expected: {pids:?}");
 }
 
+fn rust_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            found.extend(rust_sources(&p));
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            found.push(p);
+        }
+    }
+    found
+}
+
+/// Every name in `text` that starts with `prefix`, such as RIG_SAMPLE_MS.
+fn names<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+    text.match_indices(prefix)
+        .map(|(at, _)| {
+            let rest = &text[at..];
+            let end = rest[prefix.len()..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(rest.len(), |n| prefix.len() + n);
+            &rest[..end]
+        })
+        .collect()
+}
+
+#[test]
+fn help_names_every_variable_and_option() {
+    let fx = Fx::new("help_names_every_variable_and_option");
+    let out = fx.run(&["--help"]);
+    assert_code(&out, 0);
+    let help = String::from_utf8(out.stdout).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |file: &Path| fs::read_to_string(file).unwrap();
+    let sources: String = rust_sources(&src).iter().map(|f| read(f)).collect();
+    let main = read(&src.join("main.rs"));
+    let mut wanted = names(&sources, "RIG_");
+    // The command line is compared with `a == "--name"`.
+    wanted.extend(
+        names(&main, "a == \"--")
+            .iter()
+            .map(|n| n.trim_start_matches("a == \"")),
+    );
+    for known in ["RIG_SENSOR_CMD", "RIG_SAMPLE_MS", "--profile", "--help"] {
+        assert!(wanted.contains(&known), "the scan must find {known}");
+    }
+    for name in wanted {
+        assert!(help.contains(name), "rig --help does not name {name}");
+    }
+}
+
 #[test]
 fn never_open_dev() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut all = String::new();
-    for entry in fs::read_dir(&src).unwrap().flatten() {
-        let p = entry.path();
-        if p.extension().map(|e| e == "rs").unwrap_or(false) {
-            all.push_str(&fs::read_to_string(&p).unwrap());
+    let files = rust_sources(&src);
+    assert!(
+        files.contains(&src.join("main.rs")),
+        "the scan must reach the source files: {files:?}"
+    );
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        for node in ["/dev/dri", "/dev/kfd"] {
+            assert!(
+                !text.contains(node),
+                "{} must never mention {node}",
+                file.display()
+            );
         }
     }
-    assert!(
-        !all.contains("/dev/dri"),
-        "source must never mention the dri device"
-    );
-    assert!(
-        !all.contains("/dev/kfd"),
-        "source must never mention the kfd device"
-    );
 }
 
 #[test]
@@ -1246,6 +1299,41 @@ fn zero_samples_in_window() {
     );
     assert_code(&out, 6);
     assert_eq!(status_kind(&repeat_json(&fx.out(), 1)), "Void");
+}
+
+#[test]
+fn spec_sample_ms_sets_the_sysfs_period() {
+    let fx = Fx::new("spec_sample_ms_sets_the_sysfs_period");
+    fx.stub(
+        "printf 'RIG mark=timed-start\\n'\nsleep 0.5\n\
+         printf 'RIG metric=read_gbps value=100 unit=GB/s\\n'\nprintf 'RIG mark=timed-end\\n'",
+    );
+    let spec = |ms: u32| {
+        format!(
+            r#"{{"name": "s", "argv": ["./stub.sh"], "repeats": 3, "max_spread_pct": 10.0, "timeout_s": 30,
+                "profile": "profile.json", "metrics": [{{"name": "read_gbps", "unit": "GB/s"}}], "sample_ms": {ms}}}"#
+        )
+    };
+    let samples = |dir: &str, variable: &str| {
+        let args = ["run", "spec.json", "--out", dir];
+        assert_code(&fx.run_env(&args, &[("RIG_SAMPLE_MS", variable)]), 0);
+        let dir = fx.work.join(dir);
+        let period = read_json(&dir.join("manifest.json"))["sample_ms"].clone();
+        let count = repeat_json(&dir, 1)["samples"].as_array().unwrap().len();
+        (period, count)
+    };
+    fx.write_work("spec.json", &spec(200), false);
+    let (period, count) = samples("slow", "");
+    assert_eq!(period, 200);
+    assert!((1..=5).contains(&count), "{count} samples in 0.5 s");
+    let (period, count) = samples("fast", "5");
+    assert_eq!(period, 5);
+    assert!(count > 20, "{count} samples in 0.5 s");
+
+    fx.write_work("spec.json", &spec(0), false);
+    let out = fx.run_ok_spec();
+    assert_code(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sample_ms must be positive"));
 }
 
 #[test]
@@ -1563,6 +1651,24 @@ fn grandchild_killed_on_timeout_no_hang() {
         !Path::new(&format!("/proc/{gc_pid}")).exists(),
         "grandchild pid {gc_pid} still alive"
     );
+}
+
+/// `setsid` takes a process out of the group the rig kills. On Windows a process whose parent has
+/// ended escapes `taskkill` in the same way.
+#[test]
+fn a_process_the_kill_misses_does_not_hold_the_rig() {
+    let fx = Fx::new("a_process_the_kill_misses_does_not_hold_the_rig");
+    fx.stub("printf 'RIG mark=timed-start\\n'\nsetsid sleep 15 &\nsleep 30");
+    fx.spec_default_timeout(1);
+    let started = Instant::now();
+    let out = fx.run_ok_spec();
+    let elapsed = started.elapsed();
+    assert_code(&out, 4);
+    assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+    let repeat = repeat_json(&fx.out(), 1);
+    assert!(repeat["reason"].as_str().unwrap().contains("timed out"));
+    let stdout = fs::read_to_string(fx.out().join("stdout-1.txt")).unwrap();
+    assert_eq!(stdout, "RIG mark=timed-start\n", "earlier lines are kept");
 }
 
 #[test]

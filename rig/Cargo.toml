@@ -2,12 +2,17 @@
 name = "rig"
 version = "0.1.0"
 edition = "2021"
+default-run = "rig"
 
 [workspace]
 
 [[bin]]
 name = "rig"
 path = "src/main.rs"
+
+[[bin]]
+name = "rig-sensors"
+path = "src/rig_sensors.rs"
 
 [dependencies]
 serde = { version = "=1.0.228", features = ["derive"] }

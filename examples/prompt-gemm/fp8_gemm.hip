@@ -16,9 +16,12 @@
 // "bench-nohipblas" times only the named variants (for a ROCm without rocBLAS kernels for gfx1100).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+// hipBLAS in ROCm 6 hides the hipblasGemmEx overload used here behind this macro; later headers define it themselves.
+#define HIPBLAS_V2
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -159,7 +162,7 @@ __global__ __launch_bounds__(THREADS) void gemm_fp8(const uint8_t * __restrict__
                 const int ml = wm0 + i * 16 + 2 * e + lane / 16;
                 const int m = m0 + ml;
                 if (n < N) {
-                    dst[(size_t) n * M + m] = row_nan[ml] ? NAN : acc[i][j][e] * out_scale;
+                    dst[(size_t) n * M + m] = row_nan[ml] ? __builtin_nanf("") : acc[i][j][e] * out_scale;
                 }
             }
         }
@@ -259,7 +262,7 @@ __global__ __launch_bounds__(THREADS) void gemm_fp8_v2(const uint8_t * __restric
                 const int ml = wm0 + i * 16 + 2 * e + lane / 16;
                 const int m = m0 + ml;
                 if (n < N) {
-                    dst[(size_t) n * M + m] = row_nan[ml] ? NAN : acc[i][j][e] * out_scale;
+                    dst[(size_t) n * M + m] = row_nan[ml] ? __builtin_nanf("") : acc[i][j][e] * out_scale;
                 }
             }
         }
@@ -487,7 +490,7 @@ __global__ __launch_bounds__(WAM * WAN * 32) void gemm_t(const uint8_t * __restr
         for (int a = 0; a < TN; ++a) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                acc[a][b][e] = isnan_row ? NAN : acc[a][b][e] * out_scale;
+                acc[a][b][e] = isnan_row ? __builtin_nanf("") : acc[a][b][e] * out_scale;
                 const int n = n0 + wn0 + a * 16 + 2 * e + lane / 16;
                 if (n < N) {
                     out[(size_t) n * M + m] = acc[a][b][e];
@@ -715,6 +718,31 @@ static const Var * find_var(const char * name) {
     return nullptr;
 }
 
+// Start and read one timing. On Linux these are the plain event calls. On Windows hipEventElapsedTime can come out
+// negative or too short, so the host clock times launch to completion there, launch overhead included.
+#ifdef _WIN32
+static std::chrono::steady_clock::time_point host_start;
+#endif
+
+static hipError_t timing_start(hipEvent_t t0) {
+#ifdef _WIN32
+    host_start = std::chrono::steady_clock::now();
+#endif
+    return hipEventRecord(t0);
+}
+
+static hipError_t timing_ms(float * ms, hipEvent_t t0, hipEvent_t t1) {
+#ifdef _WIN32
+    (void) t0;
+    (void) t1;
+    const hipError_t e = hipDeviceSynchronize();
+    *ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - host_start).count();
+    return e;
+#else
+    return hipEventElapsedTime(ms, t0, t1);
+#endif
+}
+
 // Median of per-launch event pairs (the original method) and the mean over a batch of back-to-back launches.
 struct Timing {
     double med_us, min_us, p90_us, batch_us;
@@ -728,7 +756,7 @@ static Timing time_fn(F && f, int reps) {
     // Ramp the clocks first: a 100 ms burst of back-to-back launches, whose mean also sizes the batches below.
     int burst = 0;
     {
-        CHECK(hipEventRecord(t0));
+        CHECK(timing_start(t0));
         float m = 0;
         do {
             for (int i = 0; i < 10; ++i) {
@@ -737,18 +765,18 @@ static Timing time_fn(F && f, int reps) {
             burst += 10;
             CHECK(hipEventRecord(t1));
             CHECK(hipEventSynchronize(t1));
-            CHECK(hipEventElapsedTime(&m, t0, t1));
+            CHECK(timing_ms(&m, t0, t1));
         } while (m < 100.0f);
         burst_us = m * 1e3 / burst;
     }
     std::vector<float> ms;
     for (int i = 0; i < reps; ++i) {
-        CHECK(hipEventRecord(t0));
+        CHECK(timing_start(t0));
         f();
         CHECK(hipEventRecord(t1));
         CHECK(hipEventSynchronize(t1));
         float m;
-        CHECK(hipEventElapsedTime(&m, t0, t1));
+        CHECK(timing_ms(&m, t0, t1));
         ms.push_back(m);
     }
     std::sort(ms.begin(), ms.end());
@@ -760,14 +788,14 @@ static Timing time_fn(F && f, int reps) {
     const int B = std::max(5, (int) (4000.0 / burst_us));  // each batch lasts about 4 ms
     std::vector<double> bm;
     for (int r = 0; r < 9; ++r) {
-        CHECK(hipEventRecord(t0));
+        CHECK(timing_start(t0));
         for (int i = 0; i < B; ++i) {
             f();
         }
         CHECK(hipEventRecord(t1));
         CHECK(hipEventSynchronize(t1));
         float m;
-        CHECK(hipEventElapsedTime(&m, t0, t1));
+        CHECK(timing_ms(&m, t0, t1));
         bm.push_back(m * 1e3 / B);
     }
     std::sort(bm.begin(), bm.end());

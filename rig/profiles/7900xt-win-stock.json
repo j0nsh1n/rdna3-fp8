@@ -1,0 +1,15 @@
+{
+  "name": "7900xt-win-stock",
+  "vendor": "0x1002",
+  "device": "0x744c",
+  "od_lines": [
+    "tuning: stock",
+    "core_max_mhz: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "core_min_mhz: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "memory_max_mhz: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "power_limit_pct: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "memory_timing: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "memory_min_mhz: FILL from the first real helper output, then have a person compare with AMD's settings screen",
+    "voltage_mv: FILL from the first real helper output, then have a person compare with AMD's settings screen"
+  ]
+}

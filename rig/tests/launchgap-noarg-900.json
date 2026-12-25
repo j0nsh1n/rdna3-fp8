@@ -1,0 +1,13 @@
+{
+  "name": "launchgap-noarg-900",
+  "argv": ["build/rig-bin/launch_gap", "--mode", "chain", "--reps", "300", "--spin", "900", "--next", "noarg"],
+  "repeats": 3,
+  "max_spread_pct": 30.0,
+  "timeout_s": 120,
+  "sample_ms": 200,
+  "profile": "rig/profiles/7900xt-oc.json",
+  "metrics": [
+    {"name": "gap_second_us", "unit": "us"},
+    {"name": "idle_us", "unit": "us"}
+  ]
+}

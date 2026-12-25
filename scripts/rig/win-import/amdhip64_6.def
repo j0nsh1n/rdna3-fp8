@@ -1,0 +1,32 @@
+; The functions the example programs take from AMD's HIP runtime for Windows.
+LIBRARY amdhip64_6.dll
+EXPORTS
+hipDeviceGetAttribute
+hipDeviceGetPCIBusId
+hipDeviceSynchronize
+hipEventCreate
+hipEventDestroy
+hipEventElapsedTime
+hipEventRecord
+hipEventSynchronize
+hipFree
+hipGetDevicePropertiesR0600
+hipGetErrorString
+hipGetLastError
+hipGetSymbolAddress
+hipGetSymbolSize
+hipHostGetDevicePointer
+hipHostMalloc
+hipLaunchKernel
+hipMalloc
+hipMemcpy
+hipMemset
+hipMemsetAsync
+__hipPopCallConfiguration
+__hipPushCallConfiguration
+__hipRegisterFatBinary
+__hipRegisterFunction
+__hipRegisterVar
+hipRuntimeGetVersion
+hipStreamQuery
+__hipUnregisterFatBinary

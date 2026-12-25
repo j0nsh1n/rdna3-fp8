@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -93,7 +94,7 @@ __device__ __forceinline__ void wave_reduce_store(float (&acc)[N][R], uint32_t (
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (lane == n * R + r && row0 + r < M) {
-                dst[(size_t) n * M + row0 + r] = nanf[r] ? NAN : acc[n][r] * out_scale;
+                dst[(size_t) n * M + row0 + r] = nanf[r] ? __builtin_nanf("") : acc[n][r] * out_scale;
             }
         }
     }
@@ -306,6 +307,31 @@ static void launch_n(int N, char v, const Buffers & b, int M, int K, float s, hi
 }
 
 #ifndef FP8_GEMV_NO_MAIN
+// Start and read one timing. On Linux these are the plain event calls. On Windows hipEventElapsedTime can come out
+// negative or too short, so the host clock times launch to completion there, launch overhead included.
+#ifdef _WIN32
+static std::chrono::steady_clock::time_point host_start;
+#endif
+
+static hipError_t timing_start(hipEvent_t t0) {
+#ifdef _WIN32
+    host_start = std::chrono::steady_clock::now();
+#endif
+    return hipEventRecord(t0);
+}
+
+static hipError_t timing_ms(float * ms, hipEvent_t t0, hipEvent_t t1) {
+#ifdef _WIN32
+    (void) t0;
+    (void) t1;
+    const hipError_t e = hipDeviceSynchronize();
+    *ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - host_start).count();
+    return e;
+#else
+    return hipEventElapsedTime(ms, t0, t1);
+#endif
+}
+
 static void require_gfx1100() {
     hipDeviceProp_t prop;
     CHECK(hipGetDeviceProperties(&prop, 0));
@@ -434,20 +460,34 @@ int main(int argc, char ** argv) {
     rig_timed_start();
     std::vector<float> ms;
     for (int i = 0; i < reps; ++i) {
-        CHECK(hipEventRecord(t0));
+        CHECK(timing_start(t0));
         run();
         CHECK(hipEventRecord(t1));
         CHECK(hipEventSynchronize(t1));
         float m;
-        CHECK(hipEventElapsedTime(&m, t0, t1));
+        CHECK(timing_ms(&m, t0, t1));
         ms.push_back(m);
     }
+    // Median over 9 batches of 100 launches in a row, on the host clock: the cost of starting work is spread over 100.
+    std::vector<double> batch_us;
+    for (int b = 0; b < 9; ++b) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; ++i) {
+            run();
+        }
+        CHECK(hipDeviceSynchronize());
+        batch_us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 100);
+    }
     rig_timed_end();
+    std::sort(batch_us.begin(), batch_us.end());
     std::sort(ms.begin(), ms.end());
     const double med = ms[ms.size() / 2] * 1e3;
     std::printf("median %.2f us (min %.2f, p90 %.2f), weight read %.1f GB/s\n", med, ms.front() * 1e3,
                 ms[ms.size() * 9 / 10] * 1e3, (double) M * K / (med * 1e3));
+    std::printf("batch mean %.2f us (min %.2f, max %.2f), weight read %.1f GB/s\n", batch_us[4], batch_us.front(), batch_us.back(),
+                (double) M * K / (batch_us[4] * 1e3));
     rig_metric("median_us", med, "us");
+    rig_metric("batch_us", batch_us[4], "us");
     rig_metric("p90_us", ms[ms.size() * 9 / 10] * 1e3, "us");
     rig_metric("weight_gbps", (double) M * K / (med * 1e3), "GB/s");
     return nan_missing == 0 && nan_unexpected == 0 ? 0 : 1;

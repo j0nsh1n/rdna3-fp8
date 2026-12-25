@@ -7,6 +7,7 @@
   "profile": "rig/profiles/7900xt-oc.json",
   "metrics": [
     {"name": "median_us", "unit": "us"},
+    {"name": "batch_us", "unit": "us"},
     {"name": "weight_gbps", "unit": "GB/s"}
   ]
 }
